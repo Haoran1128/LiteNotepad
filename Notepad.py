@@ -1,0 +1,2519 @@
+import os
+import sys
+import subprocess
+import re
+import json
+import webbrowser
+import locale
+import multiprocessing
+import pickle
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, filedialog
+from tkinter import font as tkfont
+try:
+    import winreg
+except ImportError:
+    winreg = None
+try:
+    import mistune
+except ImportError:
+    mistune = None
+from notepad_core import get_core, TAG_BY_ID
+APP_NAME = "Notepad"
+APP_VERSION = "2.1.XX"
+DEFAULT_FONT_SIZE = 12
+LARGE_FILE_THRESHOLD = 2 * 1024 * 1024
+CPP_EXTS = {".cpp", ".h", ".hpp", ".c", ".cc", ".cxx", ".hxx"}
+LIGHT = {
+    "bg":"#ffffff","fg":"#1f2328","insert":"#000000","select_bg":"#cce8ff","select_fg":"#000000","status_bg":"#f3f3f3","status_fg":"#333333","menu_bg":"#f5f5f5","menu_fg":"#111111","active_bg":"#e5f3ff","active_fg":"#000000","btn_bg":"#f0f0f0","btn_fg":"#000000","btn_active":"#e0e0e0","entry_bg":"#f7f7f7","entry_border":"#cccccc","border":"#e0e0e0","line_num_bg":"#f8f8f8","line_num_fg":"#999999","caret_line":"#e8f2fc","modified_bar":"#4285d4","search_hit_bg":"#fff280","search_hit_dark_bg":"#605000",
+    "cpp_keyword":"#0000ff","cpp_type":"#2b91af","cpp_comment":"#008000","cpp_string":"#a31515","cpp_number":"#09885a","cpp_preproc":"#ff00ff","word_highlight_bg":"#e8e8e8"
+}
+DARK = {
+    "bg":"#1e1e1e","fg":"#d4d4d4","insert":"#ffffff","select_bg":"#264f78","select_fg":"#ffffff","status_bg":"#2d2d2d","status_fg":"#cccccc","menu_bg":"#2d2d2d","menu_fg":"#dddddd","active_bg":"#094771","active_fg":"#ffffff","btn_bg":"#333333","btn_fg":"#ffffff","btn_active":"#444444","entry_bg":"#252526","entry_border":"#3c3c3c","border":"#3c3c3c","line_num_bg":"#252526","line_num_fg":"#858585","caret_line":"#25374e","modified_bar":"#5899e2","search_hit_bg":"#fff280","search_hit_dark_bg":"#605000",
+    "cpp_keyword":"#569cd6","cpp_type":"#4ec9b0","cpp_comment":"#6a9955","cpp_string":"#ce9178","cpp_number":"#b5cea8","cpp_preproc":"#c586c0","word_highlight_bg":"#3a3a3a"
+}
+PAIR_MAP = {'(': ')', '[': ']', '{': '}', '"': '"', "'": "'"}
+def detect_cpp(path):
+    if not path:
+        return False
+    return os.path.splitext(path)[1].lower() in CPP_EXTS
+def get_config_path():
+    appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+    config_dir = os.path.join(appdata, "Notepad")
+    try:
+        os.makedirs(config_dir, exist_ok=True)
+    except OSError:
+        pass
+    return os.path.join(config_dir, "notepad_config.json")
+def _default_config():
+    return {"dark_on": False, "auto_theme": True, "wrap_on": True, "topmost": False,
+            "show_linenumber": True, "highlight_caret_line": False,
+            "show_modified_markers": True, "font_family": "Consolas",
+            "font_size": DEFAULT_FONT_SIZE, "window_geometry": "920x660",
+            "show_whitespace": False,
+            "cpp_syntax": False,
+            "auto_indent": False,
+            "cpp_syntax_off_by_user": False,
+            "auto_indent_off_by_user": False,
+            "gplusplus_path": "g++",
+            "tab_width": 4,
+            "word_highlight": True}
+def load_config():
+    default_cfg = _default_config()
+    cfg_path = get_config_path()
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                user_cfg = json.load(f)
+            for k, v in default_cfg.items():
+                if k not in user_cfg:
+                    user_cfg[k] = v
+            return user_cfg
+        except Exception:
+            return default_cfg
+    old_path = os.path.join(os.environ.get("TEMP", os.environ.get("TMP", ".")), "notepad_config.json")
+    if os.path.exists(old_path):
+        try:
+            with open(old_path, "r", encoding="utf-8") as f:
+                user_cfg = json.load(f)
+            for k, v in default_cfg.items():
+                if k not in user_cfg:
+                    user_cfg[k] = v
+            save_config(user_cfg)
+            try:
+                os.remove(old_path)
+            except OSError:
+                pass
+            return user_cfg
+        except Exception:
+            pass
+    return default_cfg
+def save_config(cfg_data):
+    cfg_path = get_config_path()
+    try:
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg_data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+def get_system_dark_mode():
+    if not winreg:
+        return False
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        winreg.CloseKey(key)
+        return value == 0
+    except Exception:
+        return False
+def get_dpi_scale(master):
+    try:
+        hwnd = master.winfo_id()
+        from ctypes import windll
+        dpi = windll.user32.GetDpiForWindow(hwnd)
+        return max(1.0, dpi / 96.0)
+    except Exception:
+        return 1.0
+def create_flat_button(master, text, command, get_color, width=None):
+    scale = get_dpi_scale(master.winfo_toplevel())
+    pad_x = round(10 * scale)
+    pad_y = round(3 * scale)
+    btn = tk.Label(master, text=text, font=("Segoe UI", 9), cursor="hand2", padx=pad_x, pady=pad_y)
+    def apply_style():
+        c = get_color()
+        btn.configure(bg=c["btn_bg"], fg=c["btn_fg"])
+    def on_enter(e):
+        c = get_color()
+        btn.configure(bg=c["btn_active"])
+    apply_style()
+    if width:
+        btn.configure(width=width)
+    btn.bind("<Enter>", on_enter)
+    btn.bind("<Leave>", lambda e: apply_style())
+    btn.bind("<Button-1>", lambda e: command())
+    return btn, apply_style
+def draw_modern_checkbox(canvas, checked, c, bg_color):
+    canvas.configure(bg=bg_color)
+    canvas.delete("all")
+    scale = get_dpi_scale(canvas.winfo_toplevel())
+    sz = round(14 * scale)
+    inner_offset = round(3 * scale)
+    if checked:
+        canvas.create_rectangle(0, 0, sz, sz, fill=c["active_bg"], outline=c["active_bg"])
+        canvas.create_rectangle(inner_offset, inner_offset, sz-inner_offset, sz-inner_offset, fill=c["fg"], outline=c["fg"])
+    else:
+        canvas.create_rectangle(0, 0, sz, sz, fill=bg_color, outline=c["border"], width=round(1*scale))
+class ModernCheckbox(tk.Frame):
+    def __init__(self, master, text, variable, dark=False):
+        self.dark = dark
+        c = DARK if dark else LIGHT
+        super().__init__(master, bg=c["bg"], cursor="hand2")
+        self.var = variable
+        self.c = c
+        scale = get_dpi_scale(self.winfo_toplevel())
+        box_sz = round(14 * scale)
+        self.box = tk.Canvas(self, width=box_sz, height=box_sz, bg=c["bg"], highlightthickness=0, cursor="hand2")
+        self.box.pack(side="left")
+        self.lbl = tk.Label(self, text=text, bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9), cursor="hand2")
+        self.lbl.pack(side="left", padx=(5, 0))
+        for w in (self, self.box, self.lbl):
+            w.bind("<Button-1>", self._toggle)
+        self.var.trace_add("write", self._draw)
+        self._draw()
+    def update_theme(self, dark):
+        self.dark = dark
+        c = DARK if dark else LIGHT
+        self.c = c
+        self.configure(bg=c["bg"])
+        self.box.configure(bg=c["bg"])
+        self.lbl.configure(bg=c["bg"], fg=c["fg"])
+        self._draw()
+    def _toggle(self, event=None):
+        self.var.set(not self.var.get())
+    def _draw(self, *args):
+        draw_modern_checkbox(self.box, self.var.get(), self.c, self.c["bg"])
+class ModernMessageBox(tk.Toplevel):
+    def __init__(self, parent, title, message, buttons=("OK",), dark=False):
+        super().__init__(parent)
+        self.title(title)
+        self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        self.dark = dark
+        self.configure(bg=DARK["bg"] if dark else LIGHT["bg"])
+        self._build_ui(message, buttons)
+        self.update_idletasks()
+        w, h = self.winfo_width(), self.winfo_height()
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
+        self.grab_set()
+        self.wait_window()
+    def _get_cur_color(self):
+        return DARK if self.dark else LIGHT
+    def _build_ui(self, message, buttons):
+        c = self._get_cur_color()
+        lbl = tk.Label(self, text=message, bg=c["bg"], fg=c["fg"],
+                       font=("Segoe UI", 10), wraplength=320, justify="center")
+        lbl.pack(padx=20, pady=(20, 15), fill="x")
+        btns = tk.Frame(self, bg=c["bg"])
+        btns.pack(pady=(0, 15), padx=15, fill="x")
+        btn_count = len(buttons)
+        for i in range(btn_count):
+            btns.grid_columnconfigure(i, weight=1)
+        def get_c():
+            return self._get_cur_color()
+        for idx, text in enumerate(reversed(buttons)):
+            def callback(t=text):
+                self.result = t
+                self.destroy()
+            btn_widget, fn = create_flat_button(btns, text, callback, get_c)
+            btn_widget.grid(row=0, column=btn_count-1-idx, sticky="ew", padx=3)
+class AboutDialog(tk.Toplevel):
+    def __init__(self, parent, dark=False):
+        super().__init__(parent)
+        self.title("About " + APP_NAME)
+        self.transient(parent)
+        self.resizable(False, False)
+        self.dark = dark
+        c = DARK if dark else LIGHT
+        self.configure(bg=c["bg"])
+        tk.Label(self, text=APP_NAME, bg=c["bg"], fg=c["fg"],
+                 font=("Segoe UI", 16, "bold")).pack(padx=32, pady=(22, 2))
+        tk.Label(self, text=f"Version {APP_VERSION}", bg=c["bg"],
+                 fg=c["status_fg"], font=("Segoe UI", 9)).pack(padx=32, pady=(0, 14))
+        desc = (
+            "A modern, lightweight text editor built with Python & Tkinter.\n"
+            "\n"
+            "Features:\n"
+            "     Dark / light theme with automatic system detection\n"
+            "     C++ syntax highlighting (optional native core for speed)\n"
+            "     Built-in compile & run for C/C++ using g++\n"
+            "     Markdown preview\n"
+            "     Find & replace with regex support\n"
+            "     Multi-window support\n"
+            "     Modern flat UI with DPI scaling\n"
+        )
+        tk.Label(self, text=desc, bg=c["bg"], fg=c["fg"],
+                 font=("Segoe UI", 9), justify="left", anchor="w"
+                 ).pack(padx=32, pady=(0, 18), anchor="w")
+        btn_frame = tk.Frame(self, bg=c["bg"])
+        btn_frame.pack(padx=32, pady=(0, 18), fill="x")
+        def get_c():
+            return DARK if self.dark else LIGHT
+        btn_ok, _ = create_flat_button(btn_frame, "OK", self.destroy, get_c)
+        btn_ok.pack(expand=True, fill="x", ipadx=24)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.destroy())
+        self.update_idletasks()
+        w, h = self.winfo_width(), self.winfo_height()
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+        self.grab_set()
+        self.wait_window()
+class EncodingSelectDialog(tk.Toplevel):
+    def __init__(self, parent, dark=False):
+        super().__init__(parent)
+        self.title("Select Encoding")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.dark = dark
+        self.result = None
+        self.choice_var = tk.StringVar(value="UTF-8")
+        self.options = ["UTF-8", "System ANSI", "UTF-16"]
+        c = DARK if dark else LIGHT
+        self.configure(bg=c["bg"])
+        self._build_ui()
+        self.update_idletasks()
+        w, h = self.winfo_width(), self.winfo_height()
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
+        self.grab_set()
+        self.wait_window()
+    def _get_cur_color(self):
+        return DARK if self.dark else LIGHT
+    def _build_ui(self):
+        c = self._get_cur_color()
+        self.option_widgets = []
+        self.box_widgets = []
+        self.lbl = tk.Label(self, text="Choose save encoding:", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 10))
+        self.lbl.pack(padx=20, pady=(18, 12))
+        radio_frame = tk.Frame(self, bg=c["bg"])
+        radio_frame.pack(padx=24, fill="x")
+        for opt in self.options:
+            row = tk.Frame(radio_frame, bg=c["bg"], cursor="hand2")
+            row.pack(anchor="w", pady=4)
+            scale = get_dpi_scale(self.winfo_toplevel())
+            box_sz = round(14 * scale)
+            box = tk.Canvas(row, width=box_sz, height=box_sz, bg=c["bg"], highlightthickness=0, cursor="hand2")
+            box.pack(side="left")
+            box.text = opt
+            lbl = tk.Label(row, text=opt, bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9), cursor="hand2")
+            lbl.pack(side="left", padx=(6, 0))
+            self.option_widgets.extend([row, lbl])
+            self.box_widgets.append(box)
+            for w in (row, box, lbl):
+                w.bind("<Button-1>", lambda e, v=opt: self._select(v))
+        self._update_boxes()
+        btns = tk.Frame(self, bg=c["bg"])
+        btns.pack(pady=(18, 18), padx=15, fill="x")
+        btns.grid_columnconfigure(0, weight=1)
+        btns.grid_columnconfigure(1, weight=1)
+        def get_c():
+            return self._get_cur_color()
+        def ok():
+            self.result = self.choice_var.get()
+            self.destroy()
+        def cancel():
+            self.result = None
+            self.destroy()
+        btn_ok, _ = create_flat_button(btns, "OK", ok, get_c)
+        btn_ok.grid(row=0, column=0, sticky="ew", padx=4)
+        btn_cancel, _ = create_flat_button(btns, "Cancel", cancel, get_c)
+        btn_cancel.grid(row=0, column=1, sticky="ew", padx=4)
+    def _select(self, value):
+        self.choice_var.set(value)
+        self._update_boxes()
+    def _update_boxes(self):
+        c = self._get_cur_color()
+        for box in self.box_widgets:
+            self._draw_box(box, self.choice_var.get() == box.text, c)
+    def _draw_box(self, box, checked, c=None):
+        if c is None:
+            c = self._get_cur_color()
+        box.configure(bg=c["bg"])
+        box.delete("all")
+        sz = 14
+        if checked:
+            box.create_rectangle(0, 0, sz, sz, fill=c["active_bg"], outline=c["active_bg"])
+            box.create_rectangle(3, 3, sz-3, sz-3, fill=c["fg"], outline=c["fg"])
+        else:
+            box.create_rectangle(0, 0, sz, sz, fill=c["bg"], outline=c["border"], width=1)
+class GoToLineDialog(tk.Toplevel):
+    def __init__(self, parent, max_line, dark=False):
+        super().__init__(parent)
+        self.title("Go to Line")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        self.dark = dark
+        c = DARK if dark else LIGHT
+        self.configure(bg=c["bg"])
+        lbl = tk.Label(self, text=f"Line number (1 - {max_line}):", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9))
+        lbl.pack(padx=20, pady=(15, 5))
+        self.entry = tk.Entry(self, bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
+                              relief="flat", highlightthickness=1, highlightbackground=c["entry_border"],
+                              highlightcolor=c["active_bg"], font=("Segoe UI", 9))
+        self.entry.pack(padx=20, pady=5, fill="x")
+        self.entry.focus_set()
+        btn_frame = tk.Frame(self, bg=c["bg"])
+        btn_frame.pack(padx=20, pady=(10, 15), fill="x")
+        def go():
+            text = self.entry.get().strip()
+            if not text.isdigit() or not (1 <= int(text) <= max_line):
+                ModernMessageBox(self, "Error", "Invalid line number.", dark=self.dark)
+                return
+            self.result = int(text)
+            self.destroy()
+        def get_c(): return DARK if self.dark else LIGHT
+        btn_go, _ = create_flat_button(btn_frame, "Go", go, get_c)
+        btn_go.pack(side="left", expand=True, fill="x", padx=(0, 5))
+        btn_cancel, _ = create_flat_button(btn_frame, "Cancel", self.destroy, get_c)
+        btn_cancel.pack(side="left", expand=True, fill="x", padx=(5, 0))
+        self.bind("<Return>", lambda e: go())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        w, h = self.winfo_width(), self.winfo_height()
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
+        self.grab_set()
+        self.wait_window()
+class CustomMenu(tk.Toplevel):
+    def __init__(self, master, items, dark=False, x=None, y=None, owner=None):
+        super().__init__(master)
+        self.overrideredirect(True)
+        self.dark = dark
+        self.owner = owner
+        self.state_items = []
+        self.disabled_widgets = set()
+        c = DARK if dark else LIGHT
+        self.configure(bg=c["border"])
+        try:
+            self.attributes("-topmost", master.attributes("-topmost"))
+        except tk.TclError:
+            pass
+        self.container = tk.Frame(self, bg=c["menu_bg"])
+        self.container.pack(fill="both", expand=True, padx=1, pady=1)
+        self._after_id = None
+        self.bind("<FocusOut>", self._on_focus_out)
+        for item in items:
+            if item is None:
+                tk.Frame(self.container, bg=c["border"], height=1).pack(fill="x", padx=4, pady=3)
+                continue
+            disabled_getter = None
+            is_state = False
+            state_getter = None
+            if len(item) == 5:
+                label, accel, cmd, state_getter, disabled_getter = item
+                is_state = (state_getter is not None)
+            elif len(item) == 4:
+                label, accel, cmd, state_getter = item
+                is_state = True
+                disabled_getter = None
+            elif len(item) == 3:
+                label, accel, cmd = item
+                is_state = False
+                state_getter = None
+                disabled_getter = None
+            else:
+                continue
+            row = tk.Frame(self.container, bg=c["menu_bg"], cursor="hand2")
+            row.pack(fill="x")
+            checked = False
+            if is_state:
+                checked = state_getter()
+            box = None
+            if is_state:
+                scale = get_dpi_scale(self.winfo_toplevel())
+                box_sz = round(14 * scale)
+                box = tk.Canvas(row, width=box_sz, height=box_sz, bg=c["menu_bg"],
+                                highlightthickness=0, cursor="hand2")
+                box.pack(side="left", padx=(10, 0), pady=4)
+                draw_modern_checkbox(box, checked, c, c["menu_bg"])
+                lbl = tk.Label(row, text=label, bg=c["menu_bg"], fg=c["menu_fg"],
+                               font=("Segoe UI", 9), anchor="w", padx=6, pady=4)
+                lbl.pack(side="left")
+                self.state_items.append((box, state_getter, disabled_getter))
+            else:
+                box = None
+                lbl = tk.Label(row, text=label, bg=c["menu_bg"], fg=c["menu_fg"],
+                               font=("Segoe UI", 9), anchor="w", padx=6, pady=4)
+                lbl.pack(side="left", padx=(30, 0))
+            acc = tk.Label(row, text=accel, bg=c["menu_bg"], fg=c["menu_fg"],
+                           font=("Segoe UI", 8), anchor="e", padx=10, pady=4)
+            acc.pack(side="right")
+            is_disabled = False
+            if disabled_getter is not None:
+                is_disabled = bool(disabled_getter())
+            if is_disabled:
+                lbl.configure(fg="#888888")
+                acc.configure(fg="#888888")
+                row.configure(cursor="arrow")
+                self.disabled_widgets.add(row)
+            else:
+                row.configure(cursor="hand2")
+            def on_enter(e, r=row, l=lbl, a=acc, b=box, getter=state_getter, dis_get=disabled_getter):
+                cc = DARK if self.dark else LIGHT
+                dis = bool(dis_get()) if dis_get else False
+                if dis:
+                    return
+                r.configure(bg=cc["active_bg"])
+                l.configure(bg=cc["active_bg"], fg=cc["active_fg"])
+                a.configure(bg=cc["active_bg"], fg=cc["active_fg"])
+                if b and getter:
+                    draw_modern_checkbox(b, getter(), cc, cc["active_bg"])
+            def on_leave(e, r=row, l=lbl, a=acc, b=box, getter=state_getter, dis_get=disabled_getter):
+                cc = DARK if self.dark else LIGHT
+                dis = bool(dis_get()) if dis_get else False
+                if dis:
+                    return
+                r.configure(bg=cc["menu_bg"])
+                l.configure(bg=cc["menu_bg"], fg=cc["menu_fg"])
+                a.configure(bg=cc["menu_bg"], fg=cc["menu_fg"])
+                if b and getter:
+                    draw_modern_checkbox(b, getter(), cc, cc["menu_bg"])
+            def on_click(e, cb=cmd, dis_get=disabled_getter):
+                dis = bool(dis_get()) if dis_get else False
+                if dis:
+                    return
+                self.destroy()
+                cb()
+            widgets = [row, lbl, acc] + ([box] if box else [])
+            for w in widgets:
+                w.bind("<Enter>", on_enter)
+                w.bind("<Leave>", on_leave)
+                w.bind("<Button-1>", on_click)
+        if x is not None and y is not None:
+            self.geometry(f"+{x}+{y}")
+    def refresh_states(self):
+        if not self.winfo_exists():
+            return
+        cc = DARK if self.dark else LIGHT
+        for box, getter, dis_getter in self.state_items:
+            bg = box.cget("bg")
+            draw_modern_checkbox(box, getter(), cc, bg)
+    def destroy(self):
+        if self.owner is not None and getattr(self.owner, "active_menu", None) is self:
+            self.owner.active_menu = None
+            self.owner.current_menu_btn = None
+            try:
+                self.owner._highlight_btn(None)
+            except Exception:
+                pass
+        super().destroy()
+    def _on_focus_out(self, event):
+        if not self.winfo_exists():
+            return
+        try:
+            mx, my = self.winfo_pointerxy()
+            x1, y1 = self.winfo_rootx(), self.winfo_rooty()
+            if x1 <= mx <= x1 + self.winfo_width() and y1 <= my <= y1 + self.winfo_height():
+                return
+        except tk.TclError:
+            return
+        if self._after_id is not None:
+            self.after_cancel(self._after_id)
+        self._after_id = self.after(250, self._safe_close)
+    def _safe_close(self):
+        if not self.winfo_exists():
+            return
+        try:
+            mx, my = self.winfo_pointerxy()
+            x1, y1 = self.winfo_rootx(), self.winfo_rooty()
+            if not (x1 <= mx <= x1 + self.winfo_width() and y1 <= my <= y1 + self.winfo_height()):
+                self.destroy()
+        except tk.TclError:
+            try:
+                self.destroy()
+            except Exception:
+                pass
+class ModernFindDialog(tk.Toplevel):
+    def __init__(self, master, text_widget, dark=False, clear_hit_callback=None):
+        super().__init__(master)
+        self.text = text_widget
+        self.master_ref = master
+        self.clear_hit_callback = clear_hit_callback
+        self.title("Find & Replace")
+        self.transient(master)
+        self.resizable(False, False)
+        self.dark = dark
+        self._core = get_core()
+        self.flat_buttons = []
+        self._match_list = []
+        self._match_idx = -1
+        self.use_regex = tk.BooleanVar(value=False)
+        self.match_case = tk.BooleanVar(value=False)
+        c = DARK if dark else LIGHT
+        self.configure(bg=c["bg"])
+        self._build_ui()
+        try:
+            sel = self.text.get("sel.first", "sel.last")
+            if sel and "\n" not in sel:
+                self.find_var.set(sel)
+                self.find_entry.select_range(0, tk.END)
+        except tk.TclError:
+            pass
+        self.find_entry.focus_set()
+        self.bind("<Escape>", lambda e: self._on_close())
+        self.bind("<Return>", lambda e: self.find_next())
+        self.repl_entry.bind("<Return>", lambda e: self.replace())
+        cb = lambda *a: self._rebuild_match_list()
+        self.find_var.trace_add("write", cb)
+        self.match_case.trace_add("write", cb)
+        self.use_regex.trace_add("write", cb)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._rebuild_match_list()
+    def _get_cur_color(self):
+        return DARK if self.dark else LIGHT
+    def update_theme(self, dark):
+        self.dark = dark
+        c = DARK if dark else LIGHT
+        self.configure(bg=c["bg"])
+        def refresh(w):
+            try:
+                cls = w.winfo_class()
+                if cls == "Frame":
+                    w.configure(bg=c["bg"])
+                    for child in w.winfo_children():
+                        refresh(child)
+                elif cls == "Label":
+                    w.configure(bg=c["bg"], fg=c["fg"])
+                elif cls == "Entry":
+                    w.configure(bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
+                                highlightbackground=c["entry_border"], highlightcolor=c["active_bg"])
+                if hasattr(self, "chk_case"):
+                    self.chk_case.update_theme(dark)
+                if hasattr(self, "chk_regex"):
+                    self.chk_regex.update_theme(dark)
+            except tk.TclError:
+                pass
+        for child in self.winfo_children():
+            refresh(child)
+        for _, fn in self.flat_buttons:
+            fn()
+    def _on_close(self):
+        if self.clear_hit_callback:
+            self.clear_hit_callback()
+        self.destroy()
+    def _build_ui(self):
+        c = self._get_cur_color()
+        self.grid_columnconfigure(1, weight=1)
+        pad_x, pad_y = 12, 6
+        tk.Label(self, text="Find:", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9)).grid(
+            row=0, column=0, sticky="e", padx=(pad_x, 6), pady=(pad_y*2, pad_y))
+        self.find_var = tk.StringVar()
+        self.find_entry = tk.Entry(self, textvariable=self.find_var, width=32,
+                                   bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
+                                   relief="flat", highlightthickness=1,
+                                   highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
+                                   font=("Segoe UI", 9))
+        self.find_entry.grid(row=0, column=1, sticky="we", padx=(0, pad_x), pady=(pad_y*2, pad_y), ipady=3)
+        tk.Label(self, text="Replace:", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9)).grid(
+            row=1, column=0, sticky="e", padx=(pad_x, 6), pady=pad_y)
+        self.repl_var = tk.StringVar()
+        self.repl_entry = tk.Entry(self, textvariable=self.repl_var, width=32,
+                                   bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
+                                   relief="flat", highlightthickness=1,
+                                   highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
+                                   font=("Segoe UI", 9))
+        self.repl_entry.grid(row=1, column=1, sticky="we", padx=(0, pad_x), pady=pad_y, ipady=3)
+        chk_frame = tk.Frame(self, bg=c["bg"])
+        chk_frame.grid(row=2, column=1, sticky="w", padx=(0, pad_x), pady=(pad_y, pad_y*2))
+        self.chk_case = ModernCheckbox(chk_frame, "Match case", self.match_case, dark=self.dark)
+        self.chk_case.pack(side="left", padx=(0, 15))
+        self.chk_regex = ModernCheckbox(chk_frame, "Regex", self.use_regex, dark=self.dark)
+        self.chk_regex.pack(side="left")
+        btns = tk.Frame(self, bg=c["bg"])
+        btns.grid(row=3, column=0, columnspan=2, sticky="ew", padx=(0, pad_x), pady=(0, pad_y*2))
+        for i in range(5):
+            btns.grid_columnconfigure(i, weight=1)
+        def get_c():
+            return self._get_cur_color()
+        for idx, (label, cb) in enumerate([
+            ("Find Previous", self.find_previous),
+            ("Find Next", self.find_next),
+            ("Replace", self.replace),
+            ("Replace All", self.replace_all),
+            ("Close", self._on_close),
+        ]):
+            btn, fn = create_flat_button(btns, label, cb, get_c)
+            btn.grid(row=0, column=idx, sticky="ew", padx=3)
+            self.flat_buttons.append((btn, fn))
+        self.update_idletasks()
+        w, h = self.winfo_width(), self.winfo_height()
+        x = self.master_ref.winfo_rootx() + self.master_ref.winfo_width() - w - 40
+        y = self.master_ref.winfo_rooty() + 60
+        self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
+    def _compile(self, needle, use_re, match_case):
+        flags = 0
+        if not match_case:
+            flags |= re.IGNORECASE
+        return re.compile(needle if use_re else re.escape(needle), flags=flags)
+    def _rebuild_match_list(self):
+        needle = self.find_var.get()
+        self.text.tag_remove("search_hit_under", "1.0", tk.END)
+        self.text.tag_remove("search_hit_current", "1.0", tk.END)
+        self._match_list.clear()
+        self._match_idx = -1
+        if not needle.strip():
+            return
+        full_text = self.text.get("1.0", "end-1c")
+        if self._core is not None:
+            try:
+                ranges = self._core.find_all(full_text, needle,
+                                             self.use_regex.get(), self.match_case.get())
+                if ranges is not None:
+                    for s, e in ranges:
+                        self._match_list.append((f"1.0+{s}c", f"1.0+{e}c"))
+                        self.text.tag_add("search_hit_under", f"1.0+{s}c", f"1.0+{e}c")
+                    return
+            except Exception:
+                pass
+        try:
+            pat = self._compile(needle, self.use_regex.get(), self.match_case.get())
+            matches = list(pat.finditer(full_text))
+        except re.error:
+            return
+        for m in matches:
+            s = f"1.0+{m.start()}c"
+            e = f"1.0+{m.end()}c"
+            self._match_list.append((s, e))
+            self.text.tag_add("search_hit_under", s, e)
+    def _try_compile_pattern(self):
+        needle = self.find_var.get()
+        try:
+            return self._compile(needle, self.use_regex.get(), self.match_case.get())
+        except re.error as e:
+            ModernMessageBox(self, "Regex Error", f"Regular expression error:\n{e}", dark=self.dark)
+            return None
+    def _select_match(self, idx):
+        pos, end_idx = self._match_list[idx]
+        self._match_idx = idx
+        self.text.tag_remove("search_hit_current", "1.0", tk.END)
+        self.text.tag_add("search_hit_current", pos, end_idx)
+        self.text.tag_remove("sel", "1.0", tk.END)
+        self.text.tag_add("sel", pos, end_idx)
+        self.text.mark_set(tk.INSERT, pos)
+        self.text.see(pos)
+    def find_next(self, event=None):
+        pat = self._try_compile_pattern()
+        if pat is None:
+            return "break"
+        if not self._match_list:
+            ModernMessageBox(self, "Find", "Not found", dark=self.dark)
+            return "break"
+        self._select_match((self._match_idx + 1) % len(self._match_list))
+        return "break"
+    def find_previous(self, event=None):
+        pat = self._try_compile_pattern()
+        if pat is None:
+            return "break"
+        if not self._match_list:
+            ModernMessageBox(self, "Find", "Not found", dark=self.dark)
+            return "break"
+        self._select_match((self._match_idx - 1) % len(self._match_list))
+        return "break"
+    def replace(self, event=None):
+        if str(self.text.cget("state")) == "disabled":
+            return "break"
+        pat = self._try_compile_pattern()
+        if pat is None:
+            return "break"
+        needle = self.find_var.get()
+        repl_raw = self.repl_var.get()
+        if not needle or not self._match_list:
+            return "break"
+        if not self.text.tag_ranges("sel"):
+            self.find_next()
+            return "break"
+        first = self.text.index("sel.first")
+        last = self.text.index("sel.last")
+        sel_txt = self.text.get(first, last)
+        try:
+            if self.use_regex.get():
+                new_text = pat.sub(repl_raw, sel_txt, count=1)
+            else:
+                new_text = repl_raw
+        except re.error as e:
+            ModernMessageBox(self, "Replace Error", f"Replace error:\n{e}", dark=self.dark)
+            return "break"
+        self.text.delete(first, last)
+        if new_text:
+            self.text.insert(first, new_text)
+        self._rebuild_match_list()
+        self.find_next()
+        return "break"
+    def replace_all(self, event=None):
+        if str(self.text.cget("state")) == "disabled":
+            return "break"
+        pat = self._try_compile_pattern()
+        if pat is None:
+            return "break"
+        needle = self.find_var.get()
+        repl_raw = self.repl_var.get()
+        if not needle:
+            return "break"
+        full_text = self.text.get("1.0", "end-1c")
+        try:
+            new_text, count = pat.subn(repl_raw, full_text)
+        except re.error as e:
+            ModernMessageBox(self, "Replace Error", f"Replace error:\n{e}", dark=self.dark)
+            return "break"
+        self.text.delete("1.0", tk.END)
+        self.text.insert("1.0", new_text)
+        self._rebuild_match_list()
+        ModernMessageBox(self, "Replace", f"Replaced {count} occurrences.", dark=self.dark)
+        return "break"
+class Notepad:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_NAME)
+        self.cfg = load_config()
+        self.root.geometry(self.cfg["window_geometry"])
+        self.root.rowconfigure(1, weight=1)
+        self.root.columnconfigure(0, weight=1)
+        self.root.minsize(420, 300)
+        self.filename = None
+        self.modified = False
+        self.wrap_on = self.cfg["wrap_on"]
+        self.dark_on = self.cfg["dark_on"]
+        self.auto_theme = self.cfg["auto_theme"]
+        self.topmost = self.cfg["topmost"]
+        self.show_linenumber = self.cfg["show_linenumber"]
+        self.highlight_caret_line = self.cfg["highlight_caret_line"]
+        self.show_modified_markers = self.cfg["show_modified_markers"]
+        self.show_whitespace = self.cfg.get("show_whitespace", False)
+        self.auto_indent = self.cfg.get("auto_indent", False)
+        self.modified_lines = set()
+        self.font_family = self.cfg["font_family"]
+        self.font_size = self.cfg["font_size"]
+        self.line_ending = "LF"
+        self.read_only_mode = False
+        self._suppress_modified = False
+        self.find_dialog = None
+        self.active_menu = None
+        self.current_menu_btn = None
+        self._theme_check_id = None
+        self._app_running = True
+        self.file_encoding = "utf-8"
+        self.file_encoding_display = "UTF-8"
+        self.syntax_cpp = self.cfg.get("cpp_syntax", False)
+        self.gplusplus_path = self.cfg.get("gplusplus_path", "g++")
+        try:
+            tw = int(self.cfg.get("tab_width", 4))
+        except (TypeError, ValueError):
+            tw = 4
+        if not (1 <= tw <= 10):
+            tw = 4
+        self.indent_size = tw
+        self.cpp_syntax_off_by_user = self.cfg.get("cpp_syntax_off_by_user", False)
+        self.auto_indent_off_by_user = self.cfg.get("auto_indent_off_by_user", False)
+        self._cached_total_chars = 0
+        self.word_highlight = bool(self.cfg.get("word_highlight", True))
+        self._recount_id = None
+        self._syntax_delay_id = None
+        self.core = get_core()
+        self._build_menubar()
+        self._build_editor()
+        self._build_status()
+        self.apply_theme()
+        self._bind_events()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(50, self._sync_scrollbars)
+        self._check_theme()
+        self.text.focus_set()
+        self._update_title()
+        self._update_status()
+    def _set_read_only(self, readonly):
+        self.read_only_mode = bool(readonly)
+        if self.read_only_mode:
+            self.text.tag_remove("ws_space", "1.0", tk.END)
+            self.text.tag_remove("ws_tab", "1.0", tk.END)
+            self.text.tag_remove("ws_newline", "1.0", tk.END)
+            self.text.configure(state="disabled", undo=False, cursor="arrow")
+            self.line_numbers.grid_remove()
+        else:
+            self.text.configure(state="normal", undo=True, cursor="xterm")
+            if self.show_linenumber:
+                self.line_numbers.grid(row=0, column=0, sticky="ns")
+        self._update_title()
+        self._update_status()
+    def _clear_search_hit(self):
+        self.text.tag_remove("search_hit_under", "1.0", tk.END)
+        self.text.tag_remove("search_hit_current", "1.0", tk.END)
+        self.text.tag_remove("word_highlight", "1.0", tk.END)
+        self._update_caret_line()
+    def _dump_and_save_cfg(self):
+        try:
+            win_state = self.root.state()
+        except tk.TclError:
+            win_state = "normal"
+        if win_state in ("zoomed", "iconified"):
+            geo_val = self.cfg.get("window_geometry", "920x660")
+        else:
+            geo_val = self.root.geometry()
+        save_config({
+            "dark_on": self.dark_on, "auto_theme": self.auto_theme, "wrap_on": self.wrap_on,
+            "topmost": self.topmost, "show_linenumber": self.show_linenumber,
+            "highlight_caret_line": self.highlight_caret_line,
+            "show_modified_markers": self.show_modified_markers,
+            "show_whitespace": self.show_whitespace,
+            "font_family": self.font_family, "font_size": self.font_size,
+            "window_geometry": geo_val,
+            "cpp_syntax": self.syntax_cpp,
+            "auto_indent": self.auto_indent,
+            "cpp_syntax_off_by_user": self.cpp_syntax_off_by_user,
+            "auto_indent_off_by_user": self.auto_indent_off_by_user,
+            "gplusplus_path": self.gplusplus_path,
+            "tab_width": self.indent_size,
+            "word_highlight": self.word_highlight
+        })
+    def _check_theme(self):
+        if not self._app_running or not self.root.winfo_exists():
+            return
+        if self.auto_theme:
+            dark = get_system_dark_mode()
+            if dark != self.dark_on:
+                self.dark_on = dark
+                self.apply_theme()
+                if self.find_dialog and self.find_dialog.winfo_exists():
+                    self.find_dialog.update_theme(self.dark_on)
+                self._update_caret_line()
+                self._dump_and_save_cfg()
+        if self._app_running and self.root.winfo_exists():
+            self._theme_check_id = self.root.after(2000, self._check_theme)
+    def toggle_theme(self):
+        self.dark_on = not self.dark_on
+        self.auto_theme = False
+        self.apply_theme()
+        if self.find_dialog and self.find_dialog.winfo_exists():
+            self.find_dialog.update_theme(self.dark_on)
+        self._update_caret_line()
+        self._dump_and_save_cfg()
+    def toggle_topmost(self, event=None):
+        self.topmost = not self.topmost
+        try:
+            self.root.attributes('-topmost', self.topmost)
+        except tk.TclError:
+            pass
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def toggle_linenumber(self):
+        self.show_linenumber = not self.show_linenumber
+        if self.show_linenumber and not self.read_only_mode:
+            self.line_numbers.grid(row=0, column=0, sticky="ns")
+        else:
+            self.line_numbers.grid_remove()
+        self._update_line_numbers()
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def toggle_highlight_caret_line(self):
+        self.highlight_caret_line = not self.highlight_caret_line
+        self._update_caret_line()
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def toggle_modified_markers(self):
+        self.show_modified_markers = not self.show_modified_markers
+        self._update_line_numbers()
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def toggle_whitespace(self):
+        self.show_whitespace = not self.show_whitespace
+        self._update_whitespace_tags()
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def toggle_word_highlight(self):
+        self.word_highlight = not self.word_highlight
+        if not self.word_highlight:
+            self.text.tag_remove("word_highlight", "1.0", tk.END)
+        else:
+            self._update_word_highlight()
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def _update_whitespace_tags(self):
+        self.text.tag_remove("ws_space", "1.0", tk.END)
+        self.text.tag_remove("ws_tab", "1.0", tk.END)
+        self.text.tag_remove("ws_newline", "1.0", tk.END)
+        if not self.show_whitespace or self.read_only_mode:
+            return
+        content = self.text.get("1.0", "end-1c")
+        if len(content) > 500000:
+            return
+        for m in re.finditer(r' ', content):
+            self.text.tag_add("ws_space", f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+        for m in re.finditer(r'\t', content):
+            self.text.tag_add("ws_tab", f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+        for m in re.finditer(r'\n', content):
+            self.text.tag_add("ws_newline", f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+    def _update_caret_line(self, event=None):
+        self.text.tag_remove("caretline", "1.0", tk.END)
+        if not self.highlight_caret_line:
+            return
+        c = DARK if self.dark_on else LIGHT
+        self.text.tag_configure("caretline", background=c["caret_line"])
+        line = self.text.index(tk.INSERT).split(".")[0]
+        self.text.tag_add("caretline", f"{line}.0", f"{line}.end")
+    def _update_word_highlight(self, event=None):
+        self.text.tag_remove("word_highlight", "1.0", tk.END)
+        if not self.word_highlight:
+            return
+        try:
+            sel = self.text.get("sel.first", "sel.last")
+        except tk.TclError:
+            return
+        if not sel or "\n" in sel or len(sel) > 64:
+            return
+        if not re.match(r'^\w+$', sel):
+            return
+        content = self.text.get("1.0", "end-1c")
+        if len(content) > 200000:
+            return
+        if self.core:
+            try:
+                ranges = self.core.find_word(content, sel)
+                for s, e in ranges:
+                    self.text.tag_add("word_highlight", f"1.0+{s}c", f"1.0+{e}c")
+                return
+            except Exception:
+                pass
+        try:
+            pat = re.compile(r'\b' + re.escape(sel) + r'\b')
+        except re.error:
+            return
+        for m in pat.finditer(content):
+            self.text.tag_add("word_highlight",
+                              f"1.0+{m.start()}c",
+                              f"1.0+{m.end()}c")
+    def _on_text_modified(self, event):
+        if self._suppress_modified or self.read_only_mode:
+            self.text.edit_modified(False)
+            return "break"
+        self.modified_lines.add(int(self.text.index(tk.INSERT).split(".")[0]))
+        self.text.edit_modified(False)
+        self.text.tag_remove("word_highlight", "1.0", tk.END)
+        self._set_modified(True)
+        self._update_line_numbers()
+        self._schedule_recount()
+        if self.show_whitespace:
+            if getattr(self, "_ws_rebuild_id", None):
+                try:
+                    self.root.after_cancel(self._ws_rebuild_id)
+                except Exception:
+                    pass
+            self._ws_rebuild_id = self.root.after(500, self._update_whitespace_tags)
+        if self.find_dialog and self.find_dialog.winfo_exists():
+            if getattr(self, "_find_rebuild_id", None):
+                try:
+                    self.root.after_cancel(self._find_rebuild_id)
+                except Exception:
+                    pass
+            self._find_rebuild_id = self.root.after(300, self.find_dialog._rebuild_match_list)
+    def _clear_modified_markers(self):
+        self.modified_lines.clear()
+        self._update_line_numbers()
+    def _build_menubar(self):
+        self.menubar = tk.Frame(self.root)
+        self.menubar.grid(row=0, column=0, sticky="ew")
+        self.menu_btns = {}
+        for name in ("File", "Edit", "Format", "View"):
+            btn = tk.Label(self.menubar, text=name, font=("Segoe UI", 9), padx=10, pady=5, cursor="hand2")
+            btn.pack(side="left")
+            btn.bind("<Button-1>", lambda e, n=name: self._show_menu(n))
+            btn.bind("<Enter>", lambda e, n=name: self._on_hover(n))
+            self.menu_btns[name] = btn
+        self.root.bind_all("<Button-1>", self._close_menus, add="+")
+    def _on_hover(self, name):
+        if self.active_menu and self.current_menu_btn != name:
+            self._show_menu(name)
+    def _close_menus(self, event=None):
+        if event and self.active_menu:
+            if str(event.widget).startswith(str(self.active_menu)):
+                return
+            if event.widget in self.menu_btns.values():
+                return
+        if self.active_menu:
+            self.active_menu.destroy()
+    def _highlight_btn(self, name):
+        c = DARK if self.dark_on else LIGHT
+        for n, btn in self.menu_btns.items():
+            try:
+                btn.configure(bg=c["active_bg"] if n == name else c["bg"],
+                              fg=c["active_fg"] if n == name else c["fg"])
+            except tk.TclError:
+                pass
+    def _show_menu(self, name):
+        if self.active_menu is not None and self.current_menu_btn == name:
+            self.active_menu.destroy()
+            return
+        if self.active_menu:
+            self.active_menu.destroy()
+        items = self._get_menu_items(name)
+        if not items:
+            return
+        self._highlight_btn(name)
+        btn = self.menu_btns[name]
+        x = btn.winfo_rootx()
+        y = btn.winfo_rooty() + btn.winfo_height()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x = min(x, max(0, sw - 280))
+        y = min(y, max(0, sh - 350))
+        self.active_menu = CustomMenu(self.root, items, dark=self.dark_on, x=x, y=y, owner=self)
+        self.current_menu_btn = name
+    def _get_context_menu_items(self):
+        has_selection = bool(self.text.tag_ranges("sel"))
+        if self.read_only_mode:
+            return [
+                ("Copy", "Ctrl+C", lambda: self.text.event_generate("<<Copy>>"), None, lambda: not has_selection),
+                None,
+                ("Select All", "Ctrl+A", self.select_all)
+            ]
+        return [
+            ("Undo", "Ctrl+Z", lambda: self.text.event_generate("<<Undo>>")),
+            ("Redo", "Ctrl+Y", lambda: self.text.event_generate("<<Redo>>")),
+            None,
+            ("Cut", "Ctrl+X", lambda: self.text.event_generate("<<Cut>>"), None, lambda: not has_selection),
+            ("Copy", "Ctrl+C", lambda: self.text.event_generate("<<Copy>>"), None, lambda: not has_selection),
+            ("Paste", "Ctrl+V", lambda: self.text.event_generate("<<Paste>>")),
+            ("Delete", "Del", self.delete_selection, None, lambda: not has_selection),
+            None,
+            ("Delete Line", "Ctrl+Shift+K", self.delete_current_line),
+            ("Copy Line", "Ctrl+Shift+C", self.copy_current_line),
+            ("Duplicate Line", "Ctrl+Shift+D", self.duplicate_line),
+            ("Move Line Up", "Alt+Up", self.move_line_up),
+            ("Move Line Down", "Alt+Down", self.move_line_down),
+            ("Indent", "Tab", self.indent_lines),
+            ("Outdent", "Shift+Tab", self._remove_tab),
+            ("Comment/Uncomment Line", "Ctrl+/", self.toggle_comment_lines, None,
+            lambda: not detect_cpp(self.filename)),
+            None,
+            ("Select All", "Ctrl+A", self.select_all)
+        ]
+    def _show_context_menu(self, event):
+        if self.active_menu:
+            self.active_menu.destroy()
+            self.active_menu = None
+            self.current_menu_btn = None
+            self._highlight_btn(None)
+        items = self._get_context_menu_items()
+        self.active_menu = CustomMenu(self.root, items, dark=self.dark_on, x=event.x_root, y=event.y_root, owner=self)
+        self.current_menu_btn = None
+        return "break"
+    def _get_menu_items(self, name):
+        def has_sel():
+            return bool(self.text.tag_ranges("sel"))
+        def no_sel():
+            return not bool(self.text.tag_ranges("sel"))
+        if name == "File":
+            return [
+                ("New", "Ctrl+N", self.new_file),
+                ("New Window", "Ctrl+Shift+N", self.new_app_window),
+                ("Open...", "Ctrl+O", self.open_file),
+                None,
+                ("Open Windows Run", "", self.open_windows_run),
+                ("Open Command Prompt Here", "", self.open_cmd),
+                None,
+                ("Save", "Ctrl+S", self.save_file, None, lambda: self.read_only_mode),
+                ("Save As...", "Ctrl+Shift+S", self.save_as),
+                None,
+                ("Unlock Edit", "", self.unlock_editing, None, lambda: not self.read_only_mode),
+                None,
+                ("About", "", self.show_about),
+                None,
+                ("Exit", "Ctrl+Q", self.on_close),
+            ]
+        elif name == "Edit":
+            return [
+                ("Undo", "Ctrl+Z", lambda: self.text.event_generate("<<Undo>>"), None, lambda: self.read_only_mode),
+                ("Redo", "Ctrl+Y", lambda: self.text.event_generate("<<Redo>>"), None, lambda: self.read_only_mode),
+                None,
+                ("Cut", "Ctrl+X", lambda: self.text.event_generate("<<Cut>>"), None, lambda: self.read_only_mode or no_sel()),
+                ("Copy", "Ctrl+C", lambda: self.text.event_generate("<<Copy>>"), None, no_sel),
+                ("Paste", "Ctrl+V", lambda: self.text.event_generate("<<Paste>>"), None, lambda: self.read_only_mode),
+                ("Delete", "Del", self.delete_selection, None, lambda: self.read_only_mode or no_sel()),
+                None,
+                ("Find...", "Ctrl+F", self.show_find),
+                ("Replace...", "Ctrl+H", self.show_find),
+                ("Go to Line...", "Ctrl+G", self.show_goto_line),
+                None,
+                ("Select All", "Ctrl+A", self.select_all),
+                None,
+                ("Delete Line", "Ctrl+Shift+K", self.delete_current_line, None, lambda: self.read_only_mode),
+                ("Copy Line", "Ctrl+Shift+C", self.copy_current_line),
+                ("Duplicate Line", "Ctrl+Shift+D", self.duplicate_line, None, lambda: self.read_only_mode),
+                ("Move Line Up", "Alt+Up", self.move_line_up, None, lambda: self.read_only_mode),
+                ("Move Line Down", "Alt+Down", self.move_line_down, None, lambda: self.read_only_mode),
+                ("Indent", "Tab", self.indent_lines, None, lambda: self.read_only_mode),
+                ("Outdent", "Shift+Tab", self._remove_tab, None, lambda: self.read_only_mode),
+                ("Comment/Uncomment Line", "Ctrl+/", self.toggle_comment_lines, None,
+                lambda: self.read_only_mode or not detect_cpp(self.filename)),
+                None,
+                ("Insert Date/Time", "F5", self.insert_datetime, None, lambda: self.read_only_mode),
+                None,
+                ("Sort Lines Ascending", "", lambda: self.sort_lines(True, False),
+                None, lambda: self.read_only_mode),
+                ("Sort Lines Descending", "", lambda: self.sort_lines(False, False),
+                None, lambda: self.read_only_mode),
+                ("Sort Lines Ascending (Ignore Case)", "",
+                lambda: self.sort_lines(True, True),
+                None, lambda: self.read_only_mode),
+                ("Sort Lines Descending (Ignore Case)", "",
+                lambda: self.sort_lines(False, True),
+                None, lambda: self.read_only_mode),
+                ("Remove Duplicate Lines", "", self.remove_duplicate_lines,
+                None, lambda: self.read_only_mode),
+                None,
+                ("Set g++ executable path...", "", self.set_gpp_path),
+                ("Compile Current File", "Ctrl+B", self.compile_cpp_file, None,
+                lambda: self.read_only_mode or not self.filename or not detect_cpp(self.filename)),
+                ("Run Compiled Program", "Ctrl+R", self.run_compiled_program, None,
+                lambda: self.read_only_mode or not self.filename or not detect_cpp(self.filename)),
+            ]
+        elif name == "Format":
+            return [
+                ("Word Wrap", "", self.toggle_wrap, lambda: self.wrap_on),
+                None,
+                ("Convert to CRLF (Windows)", "", lambda: self.convert_line_ending("CRLF"), None, lambda: self.read_only_mode),
+                ("Convert to LF (Unix)", "", lambda: self.convert_line_ending("LF"), None, lambda: self.read_only_mode),
+                None,
+                ("Tab Width...", "", self.set_tab_width),
+            ]
+        elif name == "View":
+            return [
+                ("Topmost", "Ctrl+T", self.toggle_topmost, lambda: self.topmost),
+                None,
+                ("Show Line Number", "", self.toggle_linenumber, lambda: self.show_linenumber, lambda: self.read_only_mode),
+                ("Highlight Current Line", "", self.toggle_highlight_caret_line, lambda: self.highlight_caret_line, lambda: self.read_only_mode),
+                ("Show Modified Markers", "", self.toggle_modified_markers, lambda: self.show_modified_markers, lambda: self.read_only_mode),
+                ("Show Whitespace", "", self.toggle_whitespace, lambda: self.show_whitespace),
+                ("Highlight Same Words", "", self.toggle_word_highlight, lambda: self.word_highlight),
+                None,
+                ("C++ Syntax Highlight", "", self.toggle_cpp_syntax, lambda: self.syntax_cpp,
+                lambda: self.read_only_mode or not detect_cpp(self.filename)),
+                ("Auto Indent", "", self.toggle_auto_indent, lambda: self.auto_indent,
+                lambda: self.read_only_mode or not detect_cpp(self.filename)),
+                None,
+                ("Dark Mode", "", self.toggle_theme, lambda: self.dark_on),
+                ("Preview Markdown", "Ctrl+Shift+P", self.preview_markdown),
+                None,
+                ("Zoom In", "Ctrl++", lambda: self.zoom(2)),
+                ("Zoom Out", "Ctrl+-", lambda: self.zoom(-2)),
+                ("Reset Zoom", "Ctrl+0", self.reset_zoom),
+            ]
+        return []
+    def set_gpp_path(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Set g++ executable path")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        c = DARK if self.dark_on else LIGHT
+        dlg.configure(bg=c["bg"])
+        tk.Label(dlg, text="Path to g++ :",
+                 bg=c["bg"], fg=c["fg"], font=("Segoe UI",9)).pack(padx=18, pady=(14,8))
+        row_frame = tk.Frame(dlg, bg=c["bg"])
+        row_frame.pack(padx=18, pady=4, fill="x")
+        row_frame.columnconfigure(0, weight=1)
+        entry = tk.Entry(row_frame, bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
+                         relief="flat", highlightthickness=1, highlightbackground=c["entry_border"],
+                         font=("Segoe UI",9))
+        entry.grid(row=0, column=0, sticky="ew")
+        entry.insert(0, self.gplusplus_path)
+        entry.focus_set()
+        def browse():
+            from tkinter import filedialog
+            cur_val = entry.get().strip()
+            init_dir = os.path.dirname(cur_val) if os.path.isfile(cur_val) else None
+            sel = filedialog.askopenfilename(
+                title="Select g++.exe",
+                initialdir=init_dir,
+                filetypes=[("Executable (*.exe)","*.exe"),("All files","*.*")]
+            )
+            if sel:
+                entry.delete(0, tk.END)
+                entry.insert(0, os.path.normpath(sel))
+        def get_c(): return DARK if self.dark_on else LIGHT
+        btn_browse, _ = create_flat_button(row_frame, "Browse", browse, get_c)
+        btn_browse.grid(row=0, column=1, padx=(8,0))
+        def ok():
+            val = entry.get().strip()
+            if val:
+                self.gplusplus_path = val
+                self.cfg["gplusplus_path"] = self.gplusplus_path
+                self._dump_and_save_cfg()
+            dlg.destroy()
+        def cancel():
+            dlg.destroy()
+        frm = tk.Frame(dlg, bg=c["bg"])
+        frm.pack(pady=14, padx=18, fill="x")
+        btn_ok, _ = create_flat_button(frm, "OK", ok, get_c)
+        btn_ok.pack(side="left", expand=True, fill="x", padx=4)
+        btn_cancel, _ = create_flat_button(frm, "Cancel", cancel, get_c)
+        btn_cancel.pack(side="left", expand=True, fill="x", padx=4)
+        dlg.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width())//2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height())//2
+        dlg.geometry(f"+{max(x,0)}+{max(y,0)}")
+        dlg.grab_set()
+        dlg.wait_window()
+    def open_windows_run(self, event=None):
+        try:
+            import ctypes
+            import time
+            VK_LWIN = 0x5B
+            VK_R = 0x52
+            KEYEVENTF_KEYUP = 0x0002
+            ctypes.windll.user32.keybd_event(VK_LWIN, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(VK_R, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(VK_R, 0, KEYEVENTF_KEYUP, 0)
+            ctypes.windll.user32.keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0)
+            
+        except Exception as e:
+            ModernMessageBox(self.root, "Error",
+                             f"Failed to open Run dialog:\n{e}",
+                             dark=self.dark_on)
+        return "break"
+    def open_cmd(self, event=None):
+        cwd = None
+        if self.filename:
+            d = os.path.dirname(self.filename)
+            if d and os.path.isdir(d):
+                cwd = d
+        if not cwd:
+            cwd = os.getcwd()
+        try:
+            subprocess.Popen(["cmd.exe"], cwd=cwd,
+                            creationflags=subprocess.CREATE_NEW_CONSOLE)
+        except Exception as e:
+            ModernMessageBox(self.root, "Error",
+                            f"Failed to open Command Prompt:\n{e}",
+                            dark=self.dark_on)
+        return "break"
+    def set_tab_width(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Tab Width")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        c = DARK if self.dark_on else LIGHT
+        dlg.configure(bg=c["bg"])
+        tk.Label(dlg, text="Tab width in spaces (1 - 10):",
+                 bg=c["bg"], fg=c["fg"],
+                 font=("Segoe UI", 9)).pack(padx=20, pady=(15, 5))
+        var = tk.StringVar(value=str(self.indent_size))
+        entry = tk.Entry(dlg, textvariable=var, width=10,
+                         bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
+                         relief="flat", highlightthickness=1,
+                         highlightbackground=c["entry_border"],
+                         highlightcolor=c["active_bg"],
+                         font=("Segoe UI", 9))
+        entry.pack(padx=20, pady=5)
+        entry.select_range(0, tk.END)
+        entry.focus_set()
+        def get_c():
+            return DARK if self.dark_on else LIGHT
+        def ok():
+            raw = var.get().strip()
+            try:
+                w = int(raw)
+            except ValueError:
+                ModernMessageBox(self.root, "Error",
+                                 "Please enter a number between 1 and 10.",
+                                 dark=self.dark_on)
+                return
+            if not (1 <= w <= 10):
+                ModernMessageBox(self.root, "Error",
+                                 "Please enter a number between 1 and 10.",
+                                 dark=self.dark_on)
+                return
+            self.indent_size = w
+            self._apply_tab_width()
+            self._dump_and_save_cfg()
+            dlg.destroy()
+        def cancel():
+            dlg.destroy()
+        frm = tk.Frame(dlg, bg=c["bg"])
+        frm.pack(pady=14, padx=20, fill="x")
+        btn_ok, _ = create_flat_button(frm, "OK", ok, get_c)
+        btn_ok.pack(side="left", expand=True, fill="x", padx=4)
+        btn_cancel, _ = create_flat_button(frm, "Cancel", cancel, get_c)
+        btn_cancel.pack(side="left", expand=True, fill="x", padx=4)
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: cancel())
+        dlg.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(x,0)}+{max(y,0)}")
+        dlg.grab_set()
+        dlg.wait_window()
+    def _compile_result_box(self, title, msg):
+        dlg = tk.Toplevel(self.root)
+        dlg.title(title)
+        dlg.transient(self.root)
+        dlg.resizable(True, True)
+        dlg.minsize(640,320)
+        dlg.configure(bg=DARK["bg"] if self.dark_on else LIGHT["bg"])
+        c = DARK if self.dark_on else LIGHT
+        txt = tk.Text(dlg, bg=c["bg"], fg=c["fg"], font=("Consolas",9), wrap="word")
+        txt.pack(padx=12,pady=12,fill="both",expand=True)
+        txt.insert("1.0", msg)
+        txt.configure(state="disabled")
+        frm_btn = tk.Frame(dlg, bg=c["bg"])
+        frm_btn.pack(pady=(0,12),padx=12,fill="x")
+        def get_c(): return DARK if self.dark_on else LIGHT
+        def close():
+            dlg.destroy()
+        ok_btn,_ = create_flat_button(frm_btn,"OK",close,get_c)
+        ok_btn.pack()
+        dlg.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width())//2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height())//2
+        dlg.geometry(f"+{max(x,0)}+{max(y,0)}")
+        dlg.grab_set()
+        dlg.wait_window()
+    def compile_cpp_file(self, event=None):
+        if not self.filename:
+            ModernMessageBox(self.root, "Warning", "This is not a C/C++ source file.", dark=self.dark_on)
+            return False
+        if not detect_cpp(self.filename):
+            ModernMessageBox(self.root, "Warning", "Please save file first.", dark=self.dark_on)
+            return False
+        if self.modified:
+            ok = self.save_file()
+            if not ok:
+                return False
+        src = self.filename
+        if sys.platform.startswith("win"):
+            out_exe = os.path.splitext(src)[0] + ".exe"
+        else:
+            out_exe = os.path.join(os.path.dirname(src), "a.out")
+        try:
+            if sys.platform.startswith("win"):
+                cmd = f'chcp 65001 >nul && "{self.gplusplus_path}" "{src}" -o "{out_exe}" -static -static-libgcc -static-libstdc++ -fdiagnostics-color=never'
+                proc = subprocess.Popen(
+                    cmd,
+                    shell=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    creationflags=subprocess.CREATE_NO_WINDOW
+                )
+            else:
+                args = [self.gplusplus_path, src, "-o", out_exe, "-static", "-static-libgcc", "-static-libstdc++"]
+                proc = subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            stdout_bytes, stderr_bytes = proc.communicate()
+            stdout = stdout_bytes.decode("utf-8", errors="replace")
+            stderr = stderr_bytes.decode("utf-8", errors="replace")
+            ret_code = proc.returncode
+        except FileNotFoundError:
+            msg = f"Cannot find g++!\nPath: {self.gplusplus_path}\nSet g++ path in Edit menu."
+            ModernMessageBox(self.root, "Compile Failed", msg, dark=self.dark_on)
+            return False
+        except Exception as e:
+            ModernMessageBox(self.root, "Compile Failed", str(e), dark=self.dark_on)
+            return False
+        full_output = (stdout + "\n" + stderr).strip()
+        if ret_code == 0:
+            msg = f"Compiled OK!\nOutput file:\n{out_exe}\n\n{full_output}"
+            self._compile_result_box("Compile Success", msg)
+            return True
+        else:
+            msg = f"g++ return code: {ret_code}\n\n{full_output}"
+            self._compile_result_box("Compile Failed", msg)
+            return False
+    def run_compiled_program(self, event=None):
+        if not self.filename:
+            ModernMessageBox(self.root, "Warning", "This is not a C/C++ source file.", dark=self.dark_on)
+            return
+        if not detect_cpp(self.filename):
+            ModernMessageBox(self.root, "Warning", "Please save file first.", dark=self.dark_on)
+            return
+        src = self.filename
+        if sys.platform.startswith("win"):
+            out_exe = os.path.splitext(src)[0] + ".exe"
+        else:
+            out_exe = os.path.join(os.path.dirname(src), "a.out")
+        if not os.path.exists(out_exe):
+            compile_ok = self.compile_cpp_file()
+            if not compile_ok:
+                return
+        try:
+            if sys.platform.startswith("win"):
+                subprocess.Popen(["cmd", "/k", out_exe], cwd=os.path.dirname(out_exe))
+            else:
+                cwd = os.path.dirname(out_exe)
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", "-a", "Terminal", out_exe], cwd=cwd)
+                else:
+                    subprocess.Popen(["x-terminal-emulator", "-e", out_exe], cwd=cwd)
+        except Exception as e:
+            ModernMessageBox(self.root, "Run Error", f"Failed to run executable:\n{str(e)}", dark=self.dark_on)
+    def unlock_editing(self):
+        dlg = ModernMessageBox(self.root, APP_NAME,
+                               "File is large, enable editing may use lots of memory.\nContinue?",
+                               buttons=("Yes", "No"), dark=self.dark_on)
+        if dlg.result == "Yes":
+            self._set_read_only(False)
+            self.text.edit_reset()
+            self.text.edit_modified(False)
+            self._set_modified(False)
+            self._clear_modified_markers()
+            self._update_whitespace_tags()
+            self._update_status()
+    def _build_editor(self):
+        frame = tk.Frame(self.root)
+        frame.grid(row=1, column=0, sticky="nsew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(1, weight=1)
+        self.editor_frame = frame
+        self.line_numbers = tk.Canvas(frame, width=40, highlightthickness=0, bd=0)
+        self.line_numbers.grid(row=0, column=0, sticky="ns")
+        self.text = tk.Text(frame, undo=True, maxundo=-1,
+                            wrap="word" if self.wrap_on else "none",
+                            font=(self.font_family, self.font_size),
+                            padx=12, pady=8, insertwidth=2,
+                            relief="flat", borderwidth=0, highlightthickness=0)
+        self.text.grid(row=0, column=1, sticky="nsew")
+        self.vbar = ttk.Scrollbar(frame, orient="vertical", command=self.text.yview)
+        self.vbar.grid(row=0, column=2, sticky="ns")
+        self.hbar = ttk.Scrollbar(frame, orient="horizontal", command=self.text.xview)
+        self.hbar.grid(row=1, column=1, sticky="ew")
+        self.text.configure(yscrollcommand=self._on_yscroll, xscrollcommand=self._on_xscroll)
+    def _build_status(self):
+        bar = tk.Frame(self.root, relief="flat", bd=0, height=22)
+        bar.grid(row=2, column=0, sticky="ew")
+        bar.columnconfigure(0, weight=1)
+        self.status_bar = bar
+        self.root.rowconfigure(2, minsize=24)
+        self.status_left = tk.Label(bar, text="", anchor="w", padx=12, pady=3,
+                                    relief="flat", bd=0, font=("Segoe UI", 9))
+        self.status_left.grid(row=0, column=0, sticky="ew")
+        self.status_right = tk.Label(bar, text="", anchor="e", padx=12, pady=3,
+                                    relief="flat", bd=0, font=("Segoe UI", 9))
+        self.status_right.grid(row=0, column=1, sticky="e")
+    def create_app_icon(self):
+        try:
+            icon = tk.PhotoImage(width=32, height=32)
+            if self.dark_on:
+                bg_color, paper_color, line_color = "#4daafc", "#1e1e1e", "#4daafc"
+            else:
+                bg_color, paper_color, line_color = "#0078d7", "#ffffff", "#0078d7"
+            icon.put(bg_color, to=(2, 2, 30, 30))
+            icon.put(paper_color, to=(6, 6, 26, 26))
+            icon.put(line_color, to=(10, 10, 22, 12))
+            icon.put(line_color, to=(10, 15, 22, 17))
+            icon.put(line_color, to=(10, 20, 16, 22))
+            self.root.iconphoto(True, icon)
+            self.app_icon = icon
+        except Exception:
+            pass
+    def apply_theme(self):
+        c = DARK if self.dark_on else LIGHT
+        self.root.configure(bg=c["bg"])
+        self.menubar.configure(bg=c["bg"])
+        self.editor_frame.configure(bg=c["bg"])
+        self.line_numbers.configure(bg=c["line_num_bg"])
+        self.text.configure(bg=c["bg"], fg=c["fg"], insertbackground=c["insert"],
+                            selectbackground=c["select_bg"], selectforeground=c["select_fg"])
+        self.text.tag_configure("caretline", background=c["caret_line"])
+        self.text.tag_configure("search_hit_under", underline=True)
+        self.text.tag_configure("search_hit_current",
+                                background=c["search_hit_dark_bg"] if self.dark_on else c["search_hit_bg"],
+                                underline=True)
+        self.text.tag_configure("ws_space", background=c["active_bg"])
+        self.text.tag_configure("ws_tab", background=c["select_bg"])
+        self.text.tag_configure("ws_newline", background=c["status_bg"])
+        self.text.tag_lower("caretline")
+        self.text.tag_raise("search_hit_under")
+        self.text.tag_raise("search_hit_current")
+        self.status_bar.configure(bg=c["status_bg"])
+        self.status_left.configure(bg=c["status_bg"], fg=c["status_fg"])
+        self.status_right.configure(bg=c["status_bg"], fg=c["status_fg"])
+        self.text.tag_configure("cpp_keyword", foreground=c["cpp_keyword"])
+        self.text.tag_configure("cpp_type", foreground=c["cpp_type"])
+        self.text.tag_configure("cpp_number", foreground=c["cpp_number"])
+        self.text.tag_configure("cpp_preproc", foreground=c["cpp_preproc"])
+        self.text.tag_configure("cpp_comment", foreground=c["cpp_comment"])
+        self.text.tag_configure("cpp_string", foreground=c["cpp_string"])
+        self.text.tag_configure("word_highlight", background=c["word_highlight_bg"])
+        self.text.tag_lower("word_highlight")
+        self.text.tag_raise("cpp_preproc")
+        self.text.tag_raise("cpp_comment")
+        self.text.tag_raise("cpp_string")
+        for btn in self.menu_btns.values():
+            btn.configure(bg=c["bg"], fg=c["fg"])
+        if self.active_menu:
+            self.active_menu.destroy()
+        self.active_menu = None
+        self.current_menu_btn = None
+        self._update_line_numbers()
+        self._apply_tab_width()
+        self.create_app_icon()
+    def _auto_pair_char(self, event):
+        if self.read_only_mode:
+            return "break"
+        char = event.char
+        if char not in PAIR_MAP:
+            return
+        close_char = PAIR_MAP[char]
+        try:
+            if self.text.tag_ranges("sel"):
+                s = self.text.index("sel.first")
+                e = self.text.index("sel.last")
+                content = self.text.get(s, e)
+                self.text.delete(s, e)
+                self.text.insert(s, char + content + close_char)
+                self.text.tag_add("sel", f"{s}+1c", f"{s}+{1+len(content)}c")
+            else:
+                idx = self.text.index(tk.INSERT)
+                self.text.insert(idx, char)
+                self.text.insert(idx + "+1c", close_char)
+                self.text.mark_set(tk.INSERT, idx + "+1c")
+            return "break"
+        except tk.TclError:
+            return
+    def _auto_pair_backspace(self, event):
+        if self.read_only_mode:
+            return "break"
+        pos = self.text.index(tk.INSERT)
+        left_pos = pos + "-1c"
+        try:
+            left_ch = self.text.get(left_pos, pos)
+            right_ch = self.text.get(pos, pos + "+1c")
+        except tk.TclError:
+            return
+        if PAIR_MAP.get(left_ch) == right_ch:
+            self.text.delete(left_pos, pos + "+1c")
+            return "break"
+    def _insert_tab(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        spaces = " " * self.indent_size
+        if self.text.tag_ranges("sel"):
+            start_line = int(self.text.index("sel.first").split(".")[0])
+            end_idx = self.text.index("sel.last")
+            end_line = int(end_idx.split(".")[0])
+            if end_idx.endswith(".0") and end_line > start_line:
+                end_line -= 1
+            for ln in range(start_line, end_line + 1):
+                self.text.insert(f"{ln}.0", spaces)
+        else:
+            self.text.insert(tk.INSERT, spaces)
+        return "break"
+    def indent_lines(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        if self.text.tag_ranges("sel"):
+            start_line = int(self.text.index("sel.first").split(".")[0])
+            end_idx = self.text.index("sel.last")
+            end_line = int(end_idx.split(".")[0])
+            if end_idx.endswith(".0") and end_line > start_line:
+                end_line -= 1
+        else:
+            start_line = end_line = int(self.text.index(tk.INSERT).split(".")[0])
+        spaces = " " * self.indent_size
+        for ln in range(start_line, end_line + 1):
+            self.text.insert(f"{ln}.0", spaces)
+        return "break"
+    def _remove_tab(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        if self.text.tag_ranges("sel"):
+            start_line = int(self.text.index("sel.first").split(".")[0])
+            end_idx = self.text.index("sel.last")
+            end_line = int(end_idx.split(".")[0])
+            if end_idx.endswith(".0") and end_line > start_line:
+                end_line -= 1
+            for ln in range(start_line, end_line + 1):
+                self._dedent_line(ln)
+        else:
+            line = int(self.text.index(tk.INSERT).split(".")[0])
+            self._dedent_line(line)
+        return "break"
+    def _dedent_line(self, ln):
+        line_text = self.text.get(f"{ln}.0", f"{ln}.end")
+        if not line_text:
+            return
+        if line_text.startswith("\t"):
+            self.text.delete(f"{ln}.0", f"{ln}.1")
+            return
+        count = 0
+        for ch in line_text:
+            if ch == " " and count < self.indent_size:
+                count += 1
+            else:
+                break
+        if count > 0:
+            self.text.delete(f"{ln}.0", f"{ln}.{count}")
+    def show_about(self, event=None):
+        AboutDialog(self.root, dark=self.dark_on)
+        return "break"
+    def _guard_edit(self, virtual_event):
+        def handler(event=None):
+            if self.read_only_mode:
+                return "break"
+            self.text.event_generate(virtual_event)
+            return "break"
+        return handler
+    def _bind_events(self):
+        self.text.bind("<<Modified>>", self._on_text_modified)
+        self.text.bind("<KeyRelease>", self._update_status)
+        self.text.bind("<ButtonRelease-1>", self._update_status)
+        self.text.bind("<Configure>", self._update_line_numbers)
+        self.text.bind("<Control-MouseWheel>", self._on_wheel_zoom)
+        self.text.bind("<Control-Button-4>", lambda e: self.zoom(2))
+        self.text.bind("<Control-Button-5>", lambda e: self.zoom(-2))
+        self.text.bind("<KeyRelease>", self._update_caret_line, add="+")
+        self.text.bind("<ButtonRelease-1>", self._update_caret_line, add="+")
+        self.text.bind("<Key>", self._auto_pair_char)
+        self.text.bind("<Tab>", self._insert_tab)
+        self.text.bind("<Shift-Tab>", self._remove_tab)
+        self.text.bind("<Control-slash>", self.toggle_comment_lines)
+        self.text.bind("<BackSpace>", self._auto_pair_backspace, add="+")
+        self.text.bind("<Map>", lambda e: self._update_line_numbers())
+        self.text.bind("<<Modified>>", lambda e: self._trigger_syntax_highlight(), add="+")
+        self.text.bind("<Return>", self.on_return_key, add="+")
+        self.text.bind("<Button-3>", self._show_context_menu)
+        self.text.bind("<ButtonRelease-1>", self._update_word_highlight, add="+")
+        self.text.bind("<KeyRelease>", self._update_word_highlight, add="+")
+        self.text.bind("<Control-Shift-K>", self.delete_current_line)
+        self.text.bind("<Control-Shift-k>", self.delete_current_line)
+        self.text.bind("<Control-Shift-C>", self.copy_current_line)
+        self.text.bind("<Control-Shift-c>", self.copy_current_line)
+        self.text.bind("<Control-Shift-D>", self.duplicate_line)
+        self.text.bind("<Control-Shift-d>", self.duplicate_line)
+        self.text.bind("<Alt-Up>", self.move_line_up)
+        self.text.bind("<Alt-Down>", self.move_line_down)
+        for seq, ev in (
+            ("<Control-v>", "<<Paste>>"), ("<Control-V>", "<<Paste>>"),
+            ("<Control-x>", "<<Cut>>"), ("<Control-X>", "<<Cut>>"),
+            ("<Control-z>", "<<Undo>>"), ("<Control-Z>", "<<Undo>>"),
+            ("<Control-y>", "<<Redo>>"), ("<Control-Y>", "<<Redo>>"),
+        ):
+            self.text.bind(seq, self._guard_edit(ev))
+        bindings = {
+            "<Control-n>": self.new_file,
+            "<Control-Shift-N>": self.new_app_window,
+            "<Control-o>": self.open_file,
+            "<Control-s>": self.save_file,
+            "<Control-Shift-S>": self.save_as,
+            "<Control-q>": self.on_close,
+            "<Control-f>": self.show_find,
+            "<Control-h>": self.show_find,
+            "<Control-g>": self.show_goto_line,
+            "<Control-a>": self.select_all,
+            "<Control-Shift-P>": self.preview_markdown,
+            "<Control-Shift-p>": self.preview_markdown,
+            "<Control-plus>": lambda e: self.zoom(2),
+            "<Control-equal>": lambda e: self.zoom(2),
+            "<Control-minus>": lambda e: self.zoom(-2),
+            "<Control-0>": self.reset_zoom,
+            "<F5>": self.insert_datetime,
+            "<Control-t>": self.toggle_topmost,
+            "<Control-b>": self.compile_cpp_file,
+            "<Control-r>": self.run_compiled_program,
+        }
+        for seq, handler in bindings.items():
+            self.root.bind(seq, handler)
+    def _update_line_numbers(self, event=None):
+        if not self.show_linenumber or self.read_only_mode:
+            self.line_numbers.delete("all")
+            return
+        i = self.text.index("@0,0")
+        line_count = int(self.text.index("end-1c").split(".")[0])
+        font_obj = tkfont.Font(family=self.font_family, size=self.font_size)
+        req_width = max(36, font_obj.measure(str(line_count)) + 20)
+        if int(self.line_numbers.cget("width")) != req_width:
+            self.line_numbers.configure(width=req_width)
+        c = DARK if self.dark_on else LIGHT
+        mark_x = 5
+        items = self.line_numbers.find_withtag("linenum")
+        idx = 0
+        self.line_numbers.delete("modmark")
+        self.line_numbers.delete("border")
+        while True:
+            dline = self.text.dlineinfo(i)
+            if dline is None:
+                break
+            y, height = dline[1], dline[3]
+            linenum = int(str(i).split(".")[0])
+            if idx < len(items):
+                self.line_numbers.coords(items[idx], req_width-8, y+height//2)
+                self.line_numbers.itemconfig(
+                    items[idx],
+                    text=str(linenum),
+                    fill=c["line_num_fg"],
+                    font=(self.font_family, self.font_size)
+                )
+            else:
+                self.line_numbers.create_text(req_width-8, y+height//2, anchor="e", text=str(linenum),
+                                              fill=c["line_num_fg"], font=(self.font_family, self.font_size),
+                                              tags="linenum")
+            if self.show_modified_markers and linenum in self.modified_lines:
+                self.line_numbers.create_line(mark_x, y, mark_x, y+height, fill=c["modified_bar"], width=2, tags="modmark")
+            idx += 1
+            i = self.text.index(f"{i}+1line")
+        while idx < len(items):
+            self.line_numbers.delete(items[idx])
+            idx += 1
+        self.line_numbers.create_line(req_width-1, 0, req_width-1, self.line_numbers.winfo_height(), fill=c["border"], tags="border")
+    def _on_yscroll(self, first, last):
+        self.vbar.set(first, last)
+        self._update_line_numbers()
+        self._update_caret_line()
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            self.vbar.grid_remove()
+        else:
+            self.vbar.grid()
+    def _on_xscroll(self, first, last):
+        self.hbar.set(first, last)
+        if self.wrap_on:
+            self.hbar.grid_remove()
+            return
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            self.hbar.grid_remove()
+        else:
+            self.hbar.grid()
+    def _sync_scrollbars(self):
+        self._on_yscroll(*self.text.yview())
+        self._on_xscroll(*self.text.xview())
+    def _set_modified(self, flag):
+        self.modified = flag
+        self._update_title()
+    def _update_title(self):
+        name = os.path.basename(self.filename) if self.filename else "Untitled"
+        mark = " *" if self.modified else ""
+        ro_text = " [READ-ONLY]" if self.read_only_mode else ""
+        self.root.title(f"{name}{mark}{ro_text} - {APP_NAME}")
+    def _get_total_chars(self):
+        return self._cached_total_chars
+    def _recount_total_chars(self):
+        self._recount_id = None
+        if not self._app_running or not self.root.winfo_exists():
+            return
+        try:
+            self._cached_total_chars = self.text.count("1.0", "end-1c", "chars")[0]
+        except Exception:
+            self._cached_total_chars = len(self.text.get("1.0", "end-1c"))
+        self._update_status()
+    def _schedule_recount(self):
+        if self._recount_id is None:
+            self._recount_id = self.root.after_idle(self._recount_total_chars)
+    def _update_status(self, event=None):
+        line, col = self.text.index(tk.INSERT).split(".")
+        total = self._cached_total_chars
+        sel_len = 0
+        sel_rng = self.text.tag_ranges("sel")
+        if sel_rng:
+            sel_len = len(self.text.get(sel_rng[0], sel_rng[1]))
+        enc_display = self.file_encoding_display if self.filename is not None else "Not saved"
+        ro_status = "[READ-ONLY LARGE FILE] " if self.read_only_mode else ""
+        self.status_left.config(text=f"{ro_status}Line {line}, Col {int(col)+1}     {self.line_ending}")
+        right_text = f"Total: {total} chars   Encoding: {enc_display}"
+        if sel_len > 0:
+            right_text += f"       Selected: {sel_len}"
+        self.status_right.config(text=right_text)
+    def _confirm_discard(self):
+        if not self.modified:
+            return True
+        name = os.path.basename(self.filename) if self.filename else "Untitled"
+        dlg = ModernMessageBox(self.root, APP_NAME, f"Save changes to {name}?",
+                               buttons=("Yes", "No", "Cancel"), dark=self.dark_on)
+        if dlg.result == "Cancel" or dlg.result is None:
+            return False
+        if dlg.result == "Yes":
+            return self.save_file()
+        return True
+    @staticmethod
+    def _read_text(path, core):
+        if core:
+            res = core.read_file(path)
+            if res[0] is not None:
+                return res
+        with open(path, "rb") as f:
+            raw = f.read()
+        line_ending = "CRLF" if b"\r\n" in raw else "LF"
+        head = raw[:4]
+        if head.startswith(b"\xff\xfe") or head.startswith(b"\xfe\xff"):
+            enc_list = [("utf-16", "UTF-16")]
+        elif head.startswith(b"\xef\xbb\xbf"):
+            enc_list = [("utf-8-sig", "UTF-8")]
+        else:
+            sys_ansi = locale.getpreferredencoding(False)
+            enc_list = [("utf-8", "UTF-8"),
+                        (sys_ansi, "System ANSI"),
+                        ("latin-1", "Latin-1")]
+        for enc, disp in enc_list:
+            try:
+                return raw.decode(enc), enc, disp, line_ending
+            except (UnicodeDecodeError, UnicodeError):
+                continue
+        raise OSError("Unknown encoding")
+    def show_goto_line(self, event=None):
+        max_line = int(self.text.index("end-1c").split(".")[0])
+        dlg = GoToLineDialog(self.root, max_line, dark=self.dark_on)
+        if dlg.result:
+            self.text.mark_set(tk.INSERT, f"{dlg.result}.0")
+            self.text.see(tk.INSERT)
+            self._update_status()
+            self._update_caret_line()
+        return "break"
+    def convert_line_ending(self, target):
+        if self.line_ending == target:
+            return
+        if self.read_only_mode:
+            ModernMessageBox(self.root, "Warning", "Cannot convert line endings in read-only mode.", dark=self.dark_on)
+            return
+        text = self.text.get("1.0", "end-1c")
+        text = text.replace("\r\n", "\n")
+        if target == "CRLF":
+            text = text.replace("\n", "\r\n")
+        self._suppress_modified = True
+        self.text.delete("1.0", tk.END)
+        self.text.insert("1.0", text)
+        self._cached_total_chars = len(text)
+        self._suppress_modified = False
+        self.text.edit_modified(False)
+        self.line_ending = target
+        self._set_modified(True)
+        self._update_status()
+        if self.active_menu:
+            self.active_menu.destroy()
+    def new_file(self, event=None):
+        if not self._confirm_discard():
+            return "break"
+        if self.find_dialog and self.find_dialog.winfo_exists():
+            self.find_dialog.destroy()
+            self.find_dialog = None
+        self._clear_search_hit()
+        self._set_read_only(False)
+        self.text.delete("1.0", tk.END)
+        self._cached_total_chars = 0
+        self.text.edit_reset()
+        self.text.edit_modified(False)
+        self.filename = None
+        self.syntax_cpp = False
+        self.auto_indent = False
+        for tag in ["cpp_keyword","cpp_type","cpp_comment","cpp_string","cpp_number","cpp_preproc"]:
+            self.text.tag_remove(tag, "1.0", tk.END)
+        self.file_encoding = "utf-8"
+        self.file_encoding_display = "UTF-8"
+        self.line_ending = "LF"
+        self._set_modified(False)
+        self._clear_modified_markers()
+        self._update_whitespace_tags()
+        self._update_status()
+        self._update_caret_line()
+        return "break"
+    def open_file(self, event=None):
+        if not self._confirm_discard():
+            return "break"
+        if self.find_dialog and self.find_dialog.winfo_exists():
+            self.find_dialog.destroy()
+            self.find_dialog = None
+        path = filedialog.askopenfilename(
+            title="Open File",
+            filetypes=[
+                ("Text Files (*.txt)", "*.txt"),
+                ("Markdown Files (*.md;*.markdown)", "*.md;*.markdown"),
+                ("C++ Files (*.cpp;*.h;*.hpp;*.c)", "*.cpp;*.h;*.hpp;*.c"),
+                ("All Files (*.*)", "*.*"),
+            ]
+        )
+        if not path:
+            return "break"
+        try:
+            file_size = os.path.getsize(path)
+        except Exception:
+            file_size = 0
+        try:
+            content, enc, disp_name, line_ending = self._read_text(path, self.core)
+            self.file_encoding = enc
+            self.file_encoding_display = disp_name
+        except OSError as e:
+            ModernMessageBox(self.root, "Error", f"Open failed:\n{e}", dark=self.dark_on)
+            return "break"
+        self._clear_search_hit()
+        self._suppress_modified = True
+        self._set_read_only(False)
+        self.text.delete("1.0", tk.END)
+        self.text.insert("1.0", content)
+        self._cached_total_chars = len(content)
+        self.text.edit_reset()
+        self.text.edit_modified(False)
+        self.text.mark_set(tk.INSERT, "1.0")
+        self.text.see("1.0")
+        self.filename = path
+        self.file_encoding = enc
+        self.line_ending = line_ending
+        self._suppress_modified = False
+        self._set_read_only(file_size > LARGE_FILE_THRESHOLD)
+        self._set_modified(False)
+        self._clear_modified_markers()
+        self._update_whitespace_tags()
+        self._update_status()
+        self._update_caret_line()
+        is_cpp = detect_cpp(self.filename)
+        if is_cpp:
+            self.syntax_cpp = not self.cpp_syntax_off_by_user
+            self.auto_indent = not self.auto_indent_off_by_user
+        else:
+            self.syntax_cpp = False
+            self.auto_indent = False
+            for tag in ["cpp_keyword","cpp_type","cpp_comment","cpp_string","cpp_number","cpp_preproc"]:
+                self.text.tag_remove(tag, "1.0", tk.END)
+        self._highlight_cpp()
+        return "break"
+    def save_file(self, event=None, force=False):
+        if self.read_only_mode and not force:
+            ModernMessageBox(self.root, "Warning",
+                             "Read-only mode, please use Save As or unlock edit.",
+                             dark=self.dark_on)
+            return False
+        if not self.filename:
+            return self.save_as()
+        content = self.text.get("1.0", "end-1c").replace("\r\n", "\n")
+        if self.line_ending == "CRLF":
+            content = content.replace("\n", "\r\n")
+        try:
+            with open(self.filename, "w", encoding=self.file_encoding, newline='') as f:
+                f.write(content)
+        except OSError as e:
+            ModernMessageBox(self.root, "Error", f"Save failed:\n{e}", dark=self.dark_on)
+            return False
+        self._set_modified(False)
+        self._clear_modified_markers()
+        return True
+    def save_as(self, event=None):
+        dlg_enc = EncodingSelectDialog(self.root, dark=self.dark_on)
+        sel = dlg_enc.result
+        if sel is None:
+            return False
+        sys_ansi = locale.getpreferredencoding(False)
+        enc_map = {
+            "UTF-8": ("utf-8", "UTF-8"),
+            "System ANSI": (sys_ansi, "System ANSI"),
+            "UTF-16": ("utf-16", "UTF-16")
+        }
+        target_enc, disp_name = enc_map[sel]
+        self.file_encoding = target_enc
+        self.file_encoding_display = disp_name
+        initial = os.path.basename(self.filename) if self.filename else "Untitled.txt"
+        cur_ext = os.path.splitext(self.filename)[1].lower() if self.filename else ""
+        default_ext = cur_ext if cur_ext else ".txt"
+        path = filedialog.asksaveasfilename(
+            title="Save As", defaultextension=default_ext,
+            filetypes=[
+                ("Text Files (*.txt)", "*.txt"),
+                ("Markdown Files (*.md;*.markdown)", "*.md;*.markdown"),
+                ("C++ Files (*.cpp;*.h;*.hpp;*.c)", "*.cpp;*.h;*.hpp;*.c"),
+                ("All Files (*.*)", "*.*"),
+            ],
+            initialfile=initial)
+        if not path:
+            return False
+        old, old_enc = self.filename, self.file_encoding
+        self.filename = path
+        self.file_encoding = target_enc
+        if not self.save_file(force=True):
+            self.filename = old
+            self.file_encoding = old_enc
+            return False
+        self._set_read_only(False)
+        self._update_title()
+        return True
+    def on_close(self, event=None):
+        if not self._confirm_discard():
+            return
+        self._app_running = False
+        self._clear_search_hit()
+        if self._theme_check_id is not None:
+            try:
+                self.root.after_cancel(self._theme_check_id)
+            except Exception:
+                pass
+            self._theme_check_id = None
+        if self._recount_id is not None:
+            try:
+                self.root.after_cancel(self._recount_id)
+            except Exception:
+                pass
+            self._recount_id = None
+        self._dump_and_save_cfg()
+        self.root.destroy()
+    def delete_selection(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        try:
+            self.text.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        return "break"
+    def select_all(self, event=None):
+        self.text.tag_add("sel", "1.0", "end-1c")
+        self.text.mark_set(tk.INSERT, "1.0")
+        self.text.see(tk.INSERT)
+        self._update_status()
+        self._update_caret_line()
+        return "break"
+    def insert_datetime(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        self.text.insert(tk.INSERT, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        self.text.see(tk.INSERT)
+        self._update_caret_line()
+        return "break"
+    def toggle_comment_lines(self, event=None):
+        if self.read_only_mode or not detect_cpp(self.filename):
+            return "break"
+        if self.text.tag_ranges("sel"):
+            start = self.text.index("sel.first")
+            end = self.text.index("sel.last")
+        else:
+            start = self.text.index(tk.INSERT)
+            end = start
+        start_line = int(start.split(".")[0])
+        end_line = int(end.split(".")[0])
+        if start_line < end_line and end.endswith(".0"):
+            end_line -= 1
+        original_text = self.text.get(f"{start_line}.0", f"{end_line}.end")
+        if self.core:
+            new_text = self.core.toggle_comment(original_text)
+        else:
+            lines = original_text.split("\n")
+            non_empty = [l for l in lines if l.strip()]
+            all_commented = bool(non_empty) and all(l.lstrip().startswith("//") for l in non_empty)
+            new_lines = []
+            for line_text in lines:
+                if all_commented:
+                    m = re.match(r'^([ \t]*)// ?', line_text)
+                    if m:
+                        new_lines.append(m.group(1) + line_text[m.end():])
+                    else:
+                        new_lines.append(line_text)
+                else:
+                    if not line_text.strip():
+                        new_lines.append(line_text)
+                        continue
+                    m = re.match(r'^([ \t]*)', line_text)
+                    indent = m.group(1)
+                    new_lines.append(indent + "// " + line_text[len(indent):])
+            new_text = "\n".join(new_lines)
+        self.text.delete(f"{start_line}.0", f"{end_line}.end")
+        self.text.insert(f"{start_line}.0", new_text)
+        self._update_caret_line()
+        self._update_status()
+        return "break"
+    def _get_line_range_for_ops(self):
+        if self.text.tag_ranges("sel"):
+            start = self.text.index("sel.first")
+            end = self.text.index("sel.last")
+            start_line = int(start.split(".")[0])
+            end_line = int(end.split(".")[0])
+            if start_line < end_line and end.endswith(".0"):
+                end_line -= 1
+            return start_line, end_line
+        return 1, int(self.text.index("end-1c").split(".")[0])
+    def sort_lines(self, ascending=True, ignore_case=False, event=None):
+        if self.read_only_mode: return "break"
+        start_line, end_line = self._get_line_range_for_ops()
+        if end_line <= start_line: return "break"
+        original = self.text.get(f"{start_line}.0", f"{end_line}.end")
+        if self.core:
+            new_text = self.core.sort_lines(original, ascending, ignore_case)
+        else:
+            lines = original.split("\n")
+            key = (lambda s: s.lower()) if ignore_case else None
+            lines.sort(key=key, reverse=not ascending)
+            new_text = "\n".join(lines)
+        self._suppress_modified = True
+        self.text.delete(f"{start_line}.0", f"{end_line}.end")
+        self.text.insert(f"{start_line}.0", new_text)
+        self._suppress_modified = False
+        self.text.edit_modified(False)
+        self._set_modified(True)
+        self._update_line_numbers()
+        self._update_status()
+        self._trigger_syntax_highlight()
+        return "break"
+    def remove_duplicate_lines(self, event=None):
+        if self.read_only_mode: return "break"
+        start_line, end_line = self._get_line_range_for_ops()
+        if end_line <= start_line: return "break"
+        original = self.text.get(f"{start_line}.0", f"{end_line}.end")
+        if self.core:
+            new_text = self.core.remove_duplicate_lines(original)
+        else:
+            seen, uniq = set(), []
+            for l in original.split("\n"):
+                if l not in seen: seen.add(l); uniq.append(l)
+            new_text = "\n".join(uniq)
+        if new_text == original: return "break"
+        self._suppress_modified = True
+        self.text.delete(f"{start_line}.0", f"{end_line}.end")
+        self.text.insert(f"{start_line}.0", new_text)
+        self._suppress_modified = False
+        self.text.edit_modified(False)
+        self._set_modified(True)
+        self._update_line_numbers()
+        self._update_status()
+        self._trigger_syntax_highlight()
+        return "break"
+    def delete_current_line(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        line = int(self.text.index(tk.INSERT).split(".")[0])
+        total = int(self.text.index("end-1c").split(".")[0])
+        if total == 1:
+            self.text.delete("1.0", "end-1c")
+        elif line < total:
+            self.text.delete(f"{line}.0", f"{line+1}.0")
+        else:
+            self.text.delete(f"{line-1}.end", f"{line}.end")
+        self._update_status()
+        return "break"
+    def copy_current_line(self, event=None):
+        line = int(self.text.index(tk.INSERT).split(".")[0])
+        content = self.text.get(f"{line}.0", f"{line}.end") + "\n"
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        return "break"
+    def move_line_up(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        pos = self.text.index(tk.INSERT)
+        line, col = map(int, pos.split("."))
+        if line <= 1:
+            return "break"
+        cur = self.text.get(f"{line}.0", f"{line}.end")
+        prev = self.text.get(f"{line-1}.0", f"{line-1}.end")
+        self.text.delete(f"{line-1}.0", f"{line}.end")
+        self.text.insert(f"{line-1}.0", cur + "\n" + prev)
+        self.text.mark_set(tk.INSERT, f"{line-1}.{col}")
+        self.text.see(tk.INSERT)
+        self._update_status()
+        return "break"
+    def move_line_down(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        pos = self.text.index(tk.INSERT)
+        line, col = map(int, pos.split("."))
+        total = int(self.text.index("end-1c").split(".")[0])
+        if line >= total:
+            return "break"
+        cur = self.text.get(f"{line}.0", f"{line}.end")
+        nxt = self.text.get(f"{line+1}.0", f"{line+1}.end")
+        self.text.delete(f"{line}.0", f"{line+1}.end")
+        self.text.insert(f"{line}.0", nxt + "\n" + cur)
+        self.text.mark_set(tk.INSERT, f"{line+1}.{col}")
+        self.text.see(tk.INSERT)
+        self._update_status()
+        return "break"
+    def duplicate_line(self, event=None):
+        if self.read_only_mode:
+            return "break"
+        line, col = map(int, self.text.index(tk.INSERT).split("."))
+        content = self.text.get(f"{line}.0", f"{line}.end")
+        self.text.insert(f"{line}.end", "\n" + content)
+        self.text.mark_set(tk.INSERT, f"{line+1}.{col}")
+        self.text.see(tk.INSERT)
+        self._update_status()
+        return "break"
+    def show_find(self, event=None):
+        if self.find_dialog and self.find_dialog.winfo_exists():
+            self.find_dialog.deiconify()
+            self.find_dialog.lift()
+            self.find_dialog.focus_force()
+            self.find_dialog.find_entry.focus_set()
+        else:
+            self.find_dialog = ModernFindDialog(self.root, self.text,
+                                                dark=self.dark_on,
+                                                clear_hit_callback=self._clear_search_hit)
+        return "break"
+    def preview_markdown(self, event=None):
+        if mistune is None:
+            ModernMessageBox(self.root, "Preview Error",
+                             "mistune is not installed.\nRun: pip install mistune",
+                             dark=self.dark_on)
+            return "break"
+        content = self.text.get("1.0", "end-1c")
+        if not content.strip():
+            return "break"
+        try:
+            md = mistune.create_markdown(plugins=['strikethrough', 'table', 'task_lists'], escape=False)
+            html_body = md(content)
+        except Exception as e:
+            ModernMessageBox(self.root, "Preview Error", f"Render failed:\n{e}", dark=self.dark_on)
+            return "break"
+        if self.dark_on:
+            css = "body{background:#1e1e1e;color:#d4d4d4;font-family:Segoe UI,Consolas;padding:24px;}h1,h2,h3,h4{color:#fff;}pre{background:#2d2d2d;padding:12px;border-radius:6px;overflow:auto;}code{background:#2d2d2d;}table{border-collapse:collapse;}th,td{border:1px solid #444;padding:6px 10px;}a{color:#5899e2;}blockquote{border-left:4px solid #555;padding-left:12px;color:#aaa;}"
+        else:
+            css = "body{background:#fff;color:#222;font-family:Segoe UI,Consolas;padding:24px;}h1,h2,h3,h4{color:#000;}pre{background:#f3f3f3;padding:12px;border-radius:6px;overflow:auto;}code{background:#f3f3f3;}table{border-collapse:collapse;}th,td{border:1px solid #ccc;padding:6px 10px;}a{color:#0066cc;}blockquote{border-left:4px solid #ccc;padding-left:12px;color:#666;}"
+        full_html = f"<!DOCTYPE html><html><head><meta charset='utf-8'><style>{css}</style></head><body>{html_body}</body></html>"
+        pickled_data = pickle.dumps(full_html)
+        p = multiprocessing.Process(target=_md_preview_worker, args=(pickled_data,))
+        p.daemon = True
+        p.start()
+        return "break"
+    def toggle_wrap(self):
+        self.wrap_on = not self.wrap_on
+        self.text.configure(wrap="word" if self.wrap_on else "none")
+        self.root.after(10, self._sync_scrollbars)
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def _apply_font(self):
+        self.text.configure(font=(self.font_family, self.font_size))
+        self._apply_tab_width()
+        self._update_line_numbers()
+        self._update_caret_line()
+    def _apply_tab_width(self):
+        try:
+            font = tkfont.Font(family=self.font_family, size=self.font_size)
+            space_w = font.measure(" ")
+            tab_px = max(1, space_w * self.indent_size)
+            self.text.configure(tabs=(tab_px,))
+        except tk.TclError:
+            pass
+    def zoom(self, delta):
+        new_size = max(6, min(72, self.font_size + delta))
+        if new_size != self.font_size:
+            self.font_size = new_size
+            self._apply_font()
+            self._dump_and_save_cfg()
+        return "break"
+    def reset_zoom(self, event=None):
+        self.font_size = DEFAULT_FONT_SIZE
+        self._apply_font()
+        self._dump_and_save_cfg()
+        return "break"
+    def _on_wheel_zoom(self, event):
+        self.zoom(2 if event.delta > 0 else -2)
+        return "break"
+    def _get_cpp_patterns(self):
+        keywords = [
+            "alignas","alignof","and","and_eq","asm","auto","bitand","bitor","bool","break",
+            "case","catch","char","char8_t","char16_t","char32_t","class","compl","concept",
+            "const","consteval","constexpr","const_cast","continue","co_await","co_return","co_yield",
+            "decltype","default","delete","do","double","dynamic_cast","else","enum","explicit",
+            "export","extern","false","float","for","friend","goto","if","inline","int","long",
+            "mutable","namespace","new","noexcept","not","not_eq","nullptr","operator","or","or_eq",
+            "private","protected","public","register","reinterpret_cast","requires","return","short",
+            "signed","sizeof","static","static_assert","static_cast","struct","switch","template","this",
+            "thread_local","throw","true","try","typedef","typeid","typename","union","unsigned","using",
+            "virtual","void","volatile","wchar_t","while","xor","xor_eq"
+        ]
+        kw = r"\b(" + "|".join(keywords) + r")\b"
+        typ = r"\b(std::\w+|int|float|double|char|void|bool|long|short|size_t)\b"
+        num = r"\b(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+\.?\d*f?)\b"
+        preproc = r"^\s*#\w+"
+        str_lit = r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\''
+        comment_single = r"//.*?$"
+        comment_multi = r"/\*.*?\*/"
+        return [
+            ("cpp_comment", comment_multi, re.DOTALL),
+            ("cpp_comment", comment_single, re.MULTILINE),
+            ("cpp_string", str_lit, 0),
+            ("cpp_preproc", preproc, re.MULTILINE),
+            ("cpp_keyword", kw, 0),
+            ("cpp_type", typ, 0),
+            ("cpp_number", num,0),
+        ]
+    def _highlight_cpp(self):
+        for tag in ["cpp_keyword","cpp_type","cpp_comment","cpp_string","cpp_number","cpp_preproc"]:
+            self.text.tag_remove(tag, "1.0", tk.END)
+        if self.filename is None or not self.syntax_cpp or self.read_only_mode:
+            return
+        content = self.text.get("1.0", "end-1c")
+        if len(content) > 200000:
+            return
+        if self.core:
+            try:
+                ranges = self.core.cpp_highlight(content)
+                for s, e, tid in ranges:
+                    self.text.tag_add(TAG_BY_ID[tid], f"1.0+{s}c", f"1.0+{e}c")
+                return
+            except Exception:
+                pass
+        content_full = self.text.get("1.0", tk.END)
+        for tag_name, pat_str, flag in self._get_cpp_patterns():
+            for m in re.compile(pat_str, flags=flag).finditer(content_full):
+                start_idx = f"1.0+{m.start()}c"
+                end_idx = f"1.0+{m.end()}c"
+                self.text.tag_add(tag_name, start_idx, end_idx)
+    def _trigger_syntax_highlight(self):
+        if self._syntax_delay_id is not None:
+            self.root.after_cancel(self._syntax_delay_id)
+        self._syntax_delay_id = self.root.after(200, self._highlight_cpp)
+    def toggle_cpp_syntax(self):
+        self.syntax_cpp = not self.syntax_cpp
+        self.cpp_syntax_off_by_user = not self.syntax_cpp
+        self._highlight_cpp()
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def toggle_auto_indent(self):
+        self.auto_indent = not self.auto_indent
+        self.auto_indent_off_by_user = not self.auto_indent
+        if self.active_menu:
+            self.active_menu.refresh_states()
+        self._dump_and_save_cfg()
+    def on_return_key(self, event=None):
+        if not self.auto_indent or self.read_only_mode:
+            return None
+        if self.text.tag_ranges("sel"):
+            self.text.delete("sel.first", "sel.last")
+        cursor_pos = self.text.index(tk.INSERT)
+        line_idx = cursor_pos.split(".")[0]
+        line_text = self.text.get(f"{line_idx}.0", f"{line_idx}.end")
+        indent_str = ""
+        for ch in line_text:
+            if ch in (" ", "\t"):
+                indent_str += ch
+            else:
+                break
+        stripped_line = line_text.strip()
+        if stripped_line.startswith("}"):
+            if len(indent_str) >= self.indent_size:
+                indent_str = indent_str[:-self.indent_size]
+        if line_text.rstrip().endswith("{"):
+            indent_str += " " * self.indent_size
+        self.text.insert(tk.INSERT, "\n" + indent_str)
+        return "break"
+    def new_app_window(self, event=None):
+        if hasattr(self.root.master, "_new_editor"):
+            self.root.master._new_editor()
+def _md_preview_worker(pickled_html):
+    try:
+        import webview
+        html = pickle.loads(pickled_html)
+        webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = False
+        webview.settings['ALLOW_FILE_URLS'] = True
+        def open_in_edge(url):
+            if not url.startswith(("http://", "https://")):
+                return
+            try:
+                subprocess.Popen(["msedge.exe", url])
+            except Exception:
+                import webbrowser
+                webbrowser.open(url)
+        inject_js = r"""
+        <script>
+        document.addEventListener('click', function(e){
+            const a = e.target.closest('a');
+            if(!a) return;
+            const href = a.getAttribute('href');
+            if(!href) return;
+            if(href.startsWith('http://') || href.startsWith('https://')){
+                e.preventDefault();
+                pywebview.api.open_in_edge(href);
+            }
+        });
+        </script>
+        """
+        html = html.replace("</body>", inject_js + "\n</body>")
+        window = webview.create_window("Markdown Preview", html=html, width=900, height=650, resizable=True)
+        window.expose(open_in_edge)
+        webview.start()
+    except Exception:
+        pass
+def _load_file_async(app, path):
+    try:
+        file_size = os.path.getsize(path)
+    except Exception:
+        file_size = 0
+    try:
+        content, enc, disp_name, line_ending = Notepad._read_text(path, app.core)
+    except Exception as e:
+        ModernMessageBox(app.root, "Open Failed", f"Failed to open: {path}\n{e}", dark=app.dark_on)
+        return
+    app._suppress_modified = True
+    app._set_read_only(False)
+    app.text.configure(undo=False)
+    app.text.delete("1.0", tk.END)
+    def finish():
+        app.text.configure(undo=True)
+        app.text.edit_reset()
+        app.text.edit_modified(False)
+        app.filename = path
+        app.file_encoding = enc
+        app.file_encoding_display = disp_name
+        app.line_ending = line_ending
+        app._suppress_modified = False
+        app._set_read_only(file_size > LARGE_FILE_THRESHOLD)
+        app._set_modified(False)
+        app._clear_modified_markers()
+        app._update_whitespace_tags()
+        app._cached_total_chars = len(content)
+        app._update_status()
+        app._update_caret_line()
+        is_cpp = detect_cpp(app.filename)
+        if is_cpp:
+            app.syntax_cpp = not app.cpp_syntax_off_by_user
+            app.auto_indent = not app.auto_indent_off_by_user
+        else:
+            app.syntax_cpp = False
+            app.auto_indent = False
+            for tag in ["cpp_keyword","cpp_type","cpp_comment","cpp_string","cpp_number","cpp_preproc"]:
+                app.text.tag_remove(tag, "1.0", tk.END)
+        app._highlight_cpp()
+    if len(content) <= 512 * 1024:
+        app.text.insert("1.0", content)
+        finish()
+        return
+    chunk_size = 256 * 1024
+    pos = 0
+    def insert_chunk():
+        nonlocal pos
+        if not app._app_running:
+            app._suppress_modified = False
+            return
+        if pos >= len(content):
+            finish()
+            return
+        end = min(pos + chunk_size, len(content))
+        app.text.insert(tk.END, content[pos:end])
+        pos = end
+        app.root.after(5, insert_chunk)
+    insert_chunk()
+def main():
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    import tkinter as tk
+    dummy_root = tk.Tk()
+    dummy_root.withdraw()
+    window_list = []
+    def on_close_win(win, app):
+        if not app._confirm_discard():
+            return
+        app._app_running = False
+        for attr in ("_theme_check_id", "_recount_id", "_syntax_delay_id",
+                     "_ws_rebuild_id", "_find_rebuild_id"):
+            tid = getattr(app, attr, None)
+            if tid is not None:
+                try:
+                    app.root.after_cancel(tid)
+                except Exception:
+                    pass
+                setattr(app, attr, None)
+        app._clear_search_hit()
+        app._dump_and_save_cfg()
+        win.destroy()
+        if app in window_list:
+            window_list.remove(app)
+        if len(window_list) == 0:
+            dummy_root.quit()
+    def create(filename=None):
+        win = tk.Toplevel(dummy_root)
+        app = Notepad(win)
+        window_list.append(app)
+        win.protocol("WM_DELETE_WINDOW", lambda w=win,a=app: on_close_win(w,a))
+        if filename and os.path.isfile(filename):
+            win.after(10, lambda p=filename: _load_file_async(app, p))
+        return app
+    dummy_root._new_editor = create
+    argfile = sys.argv[1] if len(sys.argv)>=2 else None
+    create(argfile)
+    dummy_root.mainloop()
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    main()
