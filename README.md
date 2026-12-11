@@ -1,58 +1,62 @@
 # LiteNotepad
-> A lightweight modern text & C/C++ editor built with Python‑Tkinter and native C++ acceleration.
+> A lightweight modern text & C/C++ editor powered by Python‑Tkinter and native C++ acceleration
 
 ## Overview
-LiteNotepad is a fast, feature‑rich replacement for Windows Notepad.
-The GUI layer is implemented in Python using Tkinter, while compute‑heavy work (syntax highlighting, regex search, text transformation, file encoding detection) is offloaded to a compiled C++ shared library. If the compiled DLL/SO is missing, the program will attempt to auto‑build it from `notepad_core.cpp`. Pure‑Python fallback logic exists for most features when the native core is unavailable.
+LiteNotepad is a fast and feature‑rich replacement for Windows Notepad.
 
-Primary use‑cases: general plain‑text editing, quick C/C++ source code editing, compile‑and‑run workflow inside editor, Markdown preview. Persistent configuration is stored under `%APPDATA%\Notepad\notepad_config.json`.
+The graphical user interface is implemented in Python with Tkinter. CPU‑intensive tasks such as syntax highlighting, regex search‑and‑replace, text transformation and file encoding detection are offloaded to a compiled C++ shared library.
 
-**Target Platform**: Windows (primary). Partial cross‑platform code exists but not fully validated.
+If the pre‑compiled DLL / SO binary is missing, the program will attempt to build it automatically from `notepad_core.cpp` on startup. Most editor features have pure‑Python fallback implementations so the application remains usable even when the native core fails to load.
+
+Typical use‑cases include general plain‑text editing, quick C/C++ source code development, in‑editor compile‑and‑run workflow, and Markdown preview.
+
+User settings are persisted in `%APPDATA%\Notepad\notepad_config.json`.
+
+**Target Platform**: Windows (primary target). Partial cross‑platform code exists but has not been fully tested.
 
 ## Tech Stack
-- **GUI**: Python 3 + Tkinter, custom flat‑style widgets, DPI‑aware rendering
-- **Native Core**: C++17 (auto‑compiles to `notepad_core.dll` / `libnotepad_core.so` at runtime)
-- **Extra Dependencies**:
-  - `mistune`: Markdown parsing for preview feature
-  - `pywebview`: Render Markdown preview in standalone window
-  - `g++`: Required for compiling user C/C++ code and building the native core library
+- **GUI**: Python 3 + Tkinter, custom flat‑style widgets, high‑DPI aware rendering
+- **Native Backend**: C++17, auto‑compiled into `notepad_core.dll` (Windows) / `libnotepad_core.so` (Linux) at runtime
+- **Optional Dependencies**:
+  - `mistune`: Markdown parser for preview feature
+  - `pywebview`: Standalone window renderer for Markdown preview
+  - `g++`: Required for building the native core library and compiling user‑written C/C++ code
 
 Project file list:
-- `Notepad.py`: Main application entry & GUI implementation
-- `notepad_core.cpp`: C++ high‑performance backend source
+- `Notepad.py`: Main application entry point and full GUI implementation
+- `notepad_core.cpp`: Source code of high‑performance C++ backend
 - `notepad_core.py`: Python ctypes wrapper for the C++ shared library
 - `Icon.ico`: Application icon resource
 
 ## Key Features
-
 ### General Editor
-- Auto dark/light theme following Windows system settings; manual theme toggle
-- High‑DPI scaling support, modern flat UI components
-- Multi‑window editing (`Ctrl+Shift+N` for new window instance)
-- Word wrap toggle, font zoom‑in / zoom‑out / reset zoom
-- Line numbers gutter, modified‑line markers, current‑line highlight
-- Show whitespace characters (spaces / tabs / newlines)
-- Highlight all occurrences of selected word
-- Status bar: line/column, character count, selection length, file encoding, line‑ending type
-- Large‑file protection: files >2 MB open in read‑only mode to prevent high memory consumption; unlock‑edit option available
-- Encoding support: UTF‑8 / UTF‑8‑BOM, System ANSI, UTF‑16; auto‑encoding detection on file open
-- Line‑ending conversion between CRLF (Windows) and LF (Unix)
-- Find & Replace dialog with regex support, match‑case toggle
+- Automatic dark / light theme following Windows system settings; manual theme toggle available
+- High‑DPI scaling support with modern flat UI components
+- Multi‑window editing (`Ctrl+Shift+N` to spawn a new editor instance)
+- Word‑wrap toggle, font zoom‑in / zoom‑out / reset zoom
+- Line‑number gutter, modified‑line markers, current‑line highlighting
+- Visualize whitespace characters (spaces, tabs, newlines)
+- Highlight all occurrences of the currently selected word
+- Status bar displays: line & column position, total character count, selection length, file encoding and line‑ending format
+- Large‑file protection: files larger than 2 MB open in read‑only mode to avoid excessive memory usage; unlock‑editing option is provided
+- Encoding support: UTF‑8 / UTF‑8‑BOM, System ANSI, UTF‑16; automatic encoding detection when opening files
+- Convert line endings between CRLF (Windows) and LF (Unix)
+- Find‑and‑replace dialog supporting regular expressions and case‑sensitive matching
 - Go‑to‑line (`Ctrl+G`)
-- Full undo / redo, bracket auto‑pair, auto‑indent
-- Rich right‑click context menu for line‑level operations
+- Full undo / redo history, auto bracket pairing, auto‑indent
+- Feature‑rich right‑click context menu for line‑wise operations
 
 ### C / C++ Programming Support
-- C++ syntax highlighting (powered by native C++ core, fallback regex in pure Python)
-- One‑click compile (`Ctrl+B`) using external `g++` executable, configurable g++ path
-- One‑click run compiled executable (`Ctrl+R`); spawns separate console window
-- Toggle line comment (`Ctrl+/`) for C‑style `//` comments
-- Text utilities: sort selected lines ascending / descending (case‑sensitive / case‑insensitive), remove duplicate lines
-- Auto‑indent for C‑style braces `{ }`
+- C++ syntax highlighting (powered by native C++ core, falls back to pure‑Python regex logic)
+- One‑click compile (`Ctrl+B`); path to `g++` executable is configurable
+- One‑click run compiled binary (`Ctrl+R`), launches an independent console window
+- Toggle C‑style line comments (`Ctrl+/`)
+- Text utilities: sort selected lines ascending / descending (case‑sensitive or case‑insensitive), remove duplicate lines
+- Smart auto‑indent for C‑style curly braces `{ }`
 
 ### Markdown
-- Markdown preview (`Ctrl+Shift+P`), renders inside a `pywebview` window
-- Dark‑mode aware preview CSS; supports tables, task lists, strikethrough
+- Markdown preview (`Ctrl+Shift+P`) rendered in a separate pywebview window
+- Preview CSS adapts to light / dark mode; supports tables, task lists and strikethrough syntax
 
 ### Menu & Keyboard Shortcuts
 | Shortcut | Action |
@@ -68,45 +72,44 @@ Project file list:
 | `Ctrl+R` | Run compiled program |
 | `Ctrl+/` | Toggle C++ line comment |
 | `Ctrl+Shift+P` | Markdown preview |
-| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset font size |
-| `F5` | Insert current date‑time |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / Zoom out / Reset font zoom |
+| `F5` | Insert current date‑time stamp |
 
 ## Requirements
-- Python 3.x
-- Windows OS (main target)
-- C++ compiler (`g++`): for building native core and compiling user C/C++ code
-- Optional python packages:
+- Python 3.x
+- Windows OS (primary supported platform)
+- C++ compiler (`g++`): required to build native core and compile user C/C++ source files
+- Optional Python packages:
 ```bash
 pip install mistune pywebview
 ```
+> `mistune` is required for Markdown parsing; `pywebview` renders the preview window. The preview feature will be disabled and prompt for installation if these packages are missing.
 
-> `mistune` is mandatory for Markdown preview; `pywebview` renders preview window. If missing, preview function will be disabled and prompt user to install.
-
-## Run Application
-1. Clone or download source files into one folder
-2. Launch main script:
+## How to Run
+1. Clone or download all source files into one single folder
+2. Launch the main script:
 ```bash
 python Notepad.py
 ```
-You can also pass file path as command‑line argument to open file directly:
+You may pass a file path as command‑line argument to open the target file on startup:
 ```bash
 python Notepad.py example.cpp
 ```
-
-> The program will automatically attempt to build the native C++ core library on startup if the compiled binary does not exist.
+> The program will automatically attempt to compile the native C++ core library if no pre‑built binary is found.
 
 ## Configuration
-Settings are persisted at:
+User preferences are stored at:
 `%APPDATA%\Notepad\notepad_config.json`
 
-Stores theme state, window geometry, font settings, tab width, g++ path, syntax‑highlight toggle flags and other user preferences. Do not edit manually while application is running.
+Saved settings include theme mode, window geometry, font parameters, tab width, g++ executable path, syntax‑highlight toggles and other user options.
+
+> **Note**: Do not manually edit this JSON file while the application is running.
 
 ## Known Limitations & Notes
-- This is a personal learning‑oriented project, not production‑grade software. Bugs may exist.
-- C++ syntax highlighting performance degrades for extremely large source files (>200 KB).
-- Markdown preview depends on third‑party Python packages.
-- Read‑only mode for large files disables editing as memory‑safety measure.
-- Most features degrade gracefully if the native C++ core cannot be loaded (pure‑Python fallback).
+- This is a personal learning‑oriented project and **not production‑grade software**. Bugs may exist.
+- C++ syntax‑highlight performance may degrade for extremely large source files (>200 KB).
+- Markdown preview relies entirely on third‑party Python libraries.
+- Read‑only mode for large files acts as a memory‑safety protection and disables editing.
+- Most features degrade gracefully with pure‑Python fallback when the native C++ core cannot be loaded.
 
 ## License
-

@@ -7,6 +7,8 @@
 #include <cctype>
 #include <fstream>
 #include <iostream>
+#include <filesystem>
+#include <unordered_set>
 #ifdef _WIN32
 #  define EXPORT extern "C" __declspec(dllexport)
 #  include <windows.h>
@@ -20,11 +22,6 @@ static size_t utf8_len(unsigned char c) {
     if ((c & 0xF8) == 0xF0) return 4;
     return 1;
 }
-static size_t byte_to_char(const char* s, size_t byte_off) {
-    size_t n = 0;
-    for (size_t i = 0; i < byte_off; i += utf8_len((unsigned char)s[i])) n++;
-    return n;
-}
 static std::string regex_escape(const std::string& s) {
     std::string out; out.reserve(s.size() * 2);
     for (char c : s) {
@@ -35,7 +32,7 @@ static std::string regex_escape(const std::string& s) {
 }
 static bool is_valid_utf8(const std::string& str) {
     int c, i, ix, n, j;
-    for (i = 0, ix = str.length(); i < ix; i++) {
+    for (i = 0, ix = (int)str.length(); i < ix; i++) {
         c = (unsigned char)str[i];
         if (c <= 0x7f) n = 0;
         else if ((c & 0xE0) == 0xC0) { n = 1; c &= 0x1F; }
@@ -52,20 +49,33 @@ static bool is_valid_utf8(const std::string& str) {
     }
     return true;
 }
+static std::vector<int> build_char_index(const std::string& s) {
+    std::vector<int> idx(s.size() + 1);
+    int cc = 0;
+    for (size_t k = 0; k < s.size(); k++) {
+        idx[k] = cc;
+        if (((unsigned char)s[k] & 0xC0) != 0x80) cc++;
+    }
+    idx[s.size()] = cc;
+    return idx;
+}
 static std::string utf16_to_utf8(const std::string& utf16, bool is_le) {
 #ifdef _WIN32
     if (utf16.empty()) return "";
-    int wlen = (int)utf16.size() / 2;
+    int wlen = (int)(utf16.size() / 2);
+    if (wlen <= 0) return "";
     std::wstring wstr(wlen, 0);
-    memcpy(&wstr[0], utf16.data(), utf16.size());
+    memcpy(&wstr[0], utf16.data(), (size_t)wlen * sizeof(wchar_t));
     if (!is_le) {
-        for (auto& wc : wstr) wc = ((wc & 0xFF) << 8) | ((wc >> 8) & 0xFF);
+        for (auto& wc : wstr) wc = (wchar_t)(((wc & 0xFF) << 8) | ((wc >> 8) & 0xFF));
     }
     int len = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), wlen, NULL, 0, NULL, NULL);
+    if (len <= 0) return "";
     std::string utf8(len, 0);
     WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), wlen, &utf8[0], len, NULL, NULL);
     return utf8;
 #else
+    (void)is_le;
     return utf16;
 #endif
 }
@@ -73,9 +83,11 @@ static std::string ansi_to_utf8(const std::string& ansi) {
 #ifdef _WIN32
     if (ansi.empty()) return "";
     int wlen = MultiByteToWideChar(CP_ACP, 0, ansi.c_str(), (int)ansi.length(), NULL, 0);
+    if (wlen <= 0) return "";
     std::wstring wstr(wlen, 0);
     MultiByteToWideChar(CP_ACP, 0, ansi.c_str(), (int)ansi.length(), &wstr[0], wlen);
     int len = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), wlen, NULL, 0, NULL, NULL);
+    if (len <= 0) return "";
     std::string utf8(len, 0);
     WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), wlen, &utf8[0], len, NULL, NULL);
     return utf8;
@@ -85,24 +97,33 @@ static std::string ansi_to_utf8(const std::string& ansi) {
 }
 EXPORT char* np_read_file(const char* path, int* out_enc_id, int* out_line_ending, int* out_len) {
     *out_enc_id = 0; *out_line_ending = 0; *out_len = 0;
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!path) return nullptr;
+    std::ifstream file;
+#ifdef _WIN32
+    try {
+        file.open(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    } catch (...) { return nullptr; }
+#else
+    file.open(path, std::ios::binary | std::ios::ate);
+#endif
     if (!file) return nullptr;
     std::streamsize size = file.tellg();
+    if (size < 0) return nullptr;
     file.seekg(0, std::ios::beg);
-    std::vector<char> buffer(size);
-    if (!file.read(buffer.data(), size)) return nullptr;
-    std::string raw(buffer.begin(), buffer.end());
+    std::string raw;
+    try {
+        raw.resize((size_t)size);
+        if (size > 0 && !file.read(&raw[0], size)) return nullptr;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
     if (raw.empty()) {
-        *out_len = 0;
         char* r = (char*)malloc(1);
+        if (!r) return nullptr;
         r[0] = '\0';
         return r;
     }
-    bool is_crlf = false;
-    if (raw.find("\r\n") != std::string::npos) {
-        is_crlf = true;
-        *out_line_ending = 1;
-    }
+    if (raw.find("\r\n") != std::string::npos) *out_line_ending = 1;
     int enc_id = 0;
     std::string content = raw;
     if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
@@ -126,6 +147,7 @@ EXPORT char* np_read_file(const char* path, int* out_enc_id, int* out_line_endin
     *out_enc_id = enc_id;
     *out_len = (int)content.size();
     char* result = (char*)malloc(content.size() + 1);
+    if (!result) { *out_len = 0; return nullptr; }
     memcpy(result, content.data(), content.size());
     result[content.size()] = '\0';
     return result;
@@ -166,9 +188,8 @@ EXPORT int* np_cpp_highlight(const char* text, int* out_count) {
     try {
         apply(std::regex(R"re("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')re"), 5);
         apply(std::regex(R"(/\*[\s\S]*?\*/)"), 4, true);
-        apply(std::regex(R"(//[^\n]*)"),        4, true);
-        apply(std::regex(R"(\b(std::[A-Za-z_]\w*|int|float|double|char|void|bool|long|short|size_t)\b)"),
-              1, true);
+        apply(std::regex(R"(//[^\n]*)"), 4, true);
+        apply(std::regex(R"(\b(std::[A-Za-z_]\w*|int|float|double|char|void|bool|long|short|size_t)\b)"), 1, true);
         std::string kw_pat = "\\b(";
         for (size_t i = 0; i < sizeof(CPP_KWS) / sizeof(CPP_KWS[0]); ++i) {
             if (i) kw_pat += "|";
@@ -177,7 +198,6 @@ EXPORT int* np_cpp_highlight(const char* text, int* out_count) {
         kw_pat += ")\\b";
         apply(std::regex(kw_pat), 0, true);
         apply(std::regex(R"(\b(0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+\.?[0-9]*f?)\b)"), 2, true);
-
     } catch (...) { return nullptr; }
     {
         size_t pos = 0;
@@ -197,6 +217,7 @@ EXPORT int* np_cpp_highlight(const char* text, int* out_count) {
             pos = e + 1;
         }
     }
+    std::vector<int> idx = build_char_index(src);
     std::vector<int> out;
     size_t i = 0;
     while (i < src.size()) {
@@ -204,20 +225,19 @@ EXPORT int* np_cpp_highlight(const char* text, int* out_count) {
         int tid = tags[i];
         size_t j = i;
         while (j < src.size() && tags[j] == tid) j++;
-        out.push_back((int)byte_to_char(src.data(), i));
-        out.push_back((int)byte_to_char(src.data(), j));
+        out.push_back(idx[i]);
+        out.push_back(idx[j]);
         out.push_back(tid);
         i = j;
     }
-
     if (out.empty()) return nullptr;
     *out_count = (int)out.size();
     int* r = (int*)malloc(out.size() * sizeof(int));
+    if (!r) { *out_count = 0; return nullptr; }
     memcpy(r, out.data(), out.size() * sizeof(int));
     return r;
 }
-EXPORT int* np_find_all(const char* text, const char* pattern,
-                        int use_regex, int match_case, int* out_count) {
+EXPORT int* np_find_all(const char* text, const char* pattern, int use_regex, int match_case, int* out_count) {
     *out_count = 0;
     if (!text || !pattern || !*pattern) return nullptr;
     std::string src(text), pat(pattern);
@@ -225,6 +245,7 @@ EXPORT int* np_find_all(const char* text, const char* pattern,
     std::string final_pat = use_regex ? pat : regex_escape(pat);
     auto flags = std::regex::ECMAScript;
     if (!match_case) flags |= std::regex::icase;
+    std::vector<int> idx = build_char_index(src);
     std::vector<int> out;
     try {
         std::regex re(final_pat, flags);
@@ -233,18 +254,23 @@ EXPORT int* np_find_all(const char* text, const char* pattern,
             if (it->length() == 0) continue;
             size_t s = (size_t)it->position();
             size_t e = s + it->length();
-            out.push_back((int)byte_to_char(src.data(), s));
-            out.push_back((int)byte_to_char(src.data(), e));
+            out.push_back(idx[s]);
+            out.push_back(idx[e]);
         }
     } catch (...) { return nullptr; }
-    if (out.empty()) return nullptr;
+    if (out.empty()) {
+        *out_count = 0;
+        int* r = (int*)malloc(sizeof(int));
+        if (!r) return nullptr;
+        return r;
+    }
     *out_count = (int)out.size();
     int* r = (int*)malloc(out.size() * sizeof(int));
+    if (!r) { *out_count = 0; return nullptr; }
     memcpy(r, out.data(), out.size() * sizeof(int));
     return r;
 }
-EXPORT void np_count_stats(const char* text,
-                           int64_t* out_chars, int64_t* out_lines, int64_t* out_words) {
+EXPORT void np_count_stats(const char* text, int64_t* out_chars, int64_t* out_lines, int64_t* out_words) {
     *out_chars = *out_lines = *out_words = 0;
     if (!text) return;
     const char* p = text;
@@ -287,6 +313,7 @@ EXPORT char* np_sort_lines(const char* text, int ascending, int ignore_case, int
     for (size_t i = 0; i < lines.size(); i++) { if (i) res += '\n'; res += lines[i]; }
     *out_len = (int)res.size();
     char* r = (char*)malloc(res.size() + 1);
+    if (!r) { *out_len = 0; return nullptr; }
     memcpy(r, res.data(), res.size()); r[res.size()] = '\0';
     return r;
 }
@@ -302,17 +329,16 @@ EXPORT char* np_remove_duplicate_lines(const char* text, int* out_len) {
         lines.push_back(src.substr(pos, nl - pos));
         pos = nl + 1;
     }
-    std::vector<std::string> seen_sorted;
+    std::unordered_set<std::string> seen;
+    seen.reserve(lines.size());
     for (auto& l : lines) {
-        if (std::find(seen_sorted.begin(), seen_sorted.end(), l) == seen_sorted.end()) {
-            seen_sorted.push_back(l);
-            uniq.push_back(l);
-        }
+        if (seen.insert(l).second) uniq.push_back(l);
     }
     std::string res;
     for (size_t i = 0; i < uniq.size(); i++) { if (i) res += '\n'; res += uniq[i]; }
     *out_len = (int)res.size();
     char* r = (char*)malloc(res.size() + 1);
+    if (!r) { *out_len = 0; return nullptr; }
     memcpy(r, res.data(), res.size()); r[res.size()] = '\0';
     return r;
 }
@@ -331,9 +357,7 @@ EXPORT char* np_toggle_comment(const char* text, int* out_len) {
         size_t first = line.find_first_not_of(" \t");
         if (first != std::string::npos) {
             has_non_empty = true;
-            if (line.compare(first, 2, "//") != 0) {
-                all_commented = false;
-            }
+            if (line.compare(first, 2, "//") != 0) all_commented = false;
         }
         if (nl == std::string::npos) break;
         pos = nl + 1;
@@ -350,9 +374,7 @@ EXPORT char* np_toggle_comment(const char* text, int* out_len) {
                 }
             } else {
                 size_t first = l.find_first_not_of(" \t");
-                if (first != std::string::npos) {
-                    l.insert(first, "// ");
-                }
+                if (first != std::string::npos) l.insert(first, "// ");
             }
         }
         res += l;
@@ -360,6 +382,7 @@ EXPORT char* np_toggle_comment(const char* text, int* out_len) {
     }
     *out_len = (int)res.size();
     char* r = (char*)malloc(res.size() + 1);
+    if (!r) { *out_len = 0; return nullptr; }
     memcpy(r, res.data(), res.size()); r[res.size()] = '\0';
     return r;
 }
@@ -369,6 +392,7 @@ EXPORT int* np_find_word(const char* text, const char* word, int* out_count) {
     std::string src(text);
     std::string escaped = regex_escape(word);
     std::string pattern = "\\b" + escaped + "\\b";
+    std::vector<int> idx = build_char_index(src);
     std::vector<int> out;
     try {
         std::regex re(pattern);
@@ -376,13 +400,19 @@ EXPORT int* np_find_word(const char* text, const char* word, int* out_count) {
             if (it->length() == 0) continue;
             size_t s = (size_t)it->position();
             size_t e = s + it->length();
-            out.push_back((int)byte_to_char(src.data(), s));
-            out.push_back((int)byte_to_char(src.data(), e));
+            out.push_back(idx[s]);
+            out.push_back(idx[e]);
         }
     } catch (...) { return nullptr; }
-    if (out.empty()) return nullptr;
+    if (out.empty()) {
+        *out_count = 0;
+        int* r = (int*)malloc(sizeof(int));
+        if (!r) return nullptr;
+        return r;
+    }
     *out_count = (int)out.size();
     int* r = (int*)malloc(out.size() * sizeof(int));
+    if (!r) { *out_count = 0; return nullptr; }
     memcpy(r, out.data(), out.size() * sizeof(int));
     return r;
 }
