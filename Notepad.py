@@ -1035,6 +1035,8 @@ class Notepad:
         self.cfg = load_config()
         self.root.geometry(self.cfg["window_geometry"])
         self.root.rowconfigure(1, weight=1)
+        self.root.rowconfigure(2, weight=0)
+        self.root.rowconfigure(3, weight=0)
         self.root.columnconfigure(0, weight=1)
         self.root.minsize(420, 300)
         self.filename = None
@@ -1081,11 +1083,14 @@ class Notepad:
         self._recount_id = None
         self._syntax_delay_id = None
         self.core = get_core()
+        
         self._build_menubar()
         self._build_editor()
+        self._build_output()
         self._build_status()
         self.apply_theme()
         self._bind_events()
+        
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(50, self._sync_scrollbars)
         self._check_theme()
@@ -1705,34 +1710,32 @@ class Notepad:
             if sys.platform.startswith("win"):
                 cmd = f'chcp 65001 >nul && "{self.gplusplus_path}" "{src}" -o "{out_exe}" -static -static-libgcc -static-libstdc++ -fdiagnostics-color=never'
                 proc = subprocess.Popen(
-                    cmd,
-                    shell=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     creationflags=subprocess.CREATE_NO_WINDOW
                 )
             else:
                 args = [self.gplusplus_path, src, "-o", out_exe, "-static", "-static-libgcc", "-static-libstdc++"]
-                proc = subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             stdout_bytes, stderr_bytes = proc.communicate()
             stdout = stdout_bytes.decode("utf-8", errors="replace")
             stderr = stderr_bytes.decode("utf-8", errors="replace")
             ret_code = proc.returncode
         except FileNotFoundError:
-            msg = f"Cannot find g++!\nPath: {self.gplusplus_path}\nSet g++ path in Edit menu."
-            ModernMessageBox(self.root, "Compile Failed", msg, dark=self.dark_on)
+            msg = f"Cannot find g++!\nPath: {self.gplusplus_path}\nSet g++ path in Settings/Tools menu."
+            self._show_output(msg)
             return False
         except Exception as e:
-            ModernMessageBox(self.root, "Compile Failed", str(e), dark=self.dark_on)
+            self._show_output(f"Compile Failed:\n{str(e)}")
             return False
+            
         full_output = (stdout + "\n" + stderr).strip()
         if ret_code == 0:
             msg = f"Compiled OK!\nOutput file:\n{out_exe}\n\n{full_output}"
-            self._compile_result_box("Compile Success", msg)
+            self._show_output(msg)
             return True
         else:
             msg = f"g++ return code: {ret_code}\n\n{full_output}"
-            self._compile_result_box("Compile Failed", msg)
+            self._show_output(msg)
             return False
     def run_compiled_program(self, event=None):
         if not self.filename:
@@ -1792,18 +1795,54 @@ class Notepad:
         self.hbar = ttk.Scrollbar(frame, orient="horizontal", command=self.text.xview)
         self.hbar.grid(row=1, column=1, sticky="ew")
         self.text.configure(yscrollcommand=self._on_yscroll, xscrollcommand=self._on_xscroll)
+    def _build_output(self):
+        self.output_frame = tk.Frame(self.root, height=180)
+        self.output_frame.grid(row=2, column=0, sticky="nsew")
+        self.output_frame.grid_propagate(False)
+        self.output_frame.grid_remove()
+        
+        self.output_header = tk.Frame(self.output_frame)
+        self.output_header.pack(fill="x")
+        
+        self.output_title = tk.Label(self.output_header, text="Output", font=("Segoe UI", 9, "bold"), anchor="w")
+        self.output_title.pack(side="left", padx=10, pady=4)
+        
+        self.output_close = tk.Label(self.output_header, text="✕", font=("Segoe UI", 10), cursor="hand2")
+        self.output_close.pack(side="right", padx=10)
+        self.output_close.bind("<Button-1>", lambda e: self.output_frame.grid_remove())
+        
+        self.output_text = tk.Text(self.output_frame, wrap="none", font=("Consolas", 9), 
+                                   relief="flat", borderwidth=0, highlightthickness=0, padx=10, pady=5)
+        self.output_text.pack(fill="both", expand=True)
+        self.output_text.configure(state="disabled")
+
     def _build_status(self):
         bar = tk.Frame(self.root, relief="flat", bd=0, height=22)
-        bar.grid(row=2, column=0, sticky="ew")
+        bar.grid(row=3, column=0, sticky="ew")
         bar.columnconfigure(0, weight=1)
         self.status_bar = bar
-        self.root.rowconfigure(2, minsize=24)
+        self.root.rowconfigure(3, minsize=24)
+        
         self.status_left = tk.Label(bar, text="", anchor="w", padx=12, pady=3,
                                     relief="flat", bd=0, font=("Segoe UI", 9))
         self.status_left.grid(row=0, column=0, sticky="ew")
+        
         self.status_right = tk.Label(bar, text="", anchor="e", padx=12, pady=3,
                                     relief="flat", bd=0, font=("Segoe UI", 9))
         self.status_right.grid(row=0, column=1, sticky="e")
+    def _show_output(self, msg):
+        c = DARK if self.dark_on else LIGHT
+        self.output_frame.configure(bg=c["status_bg"])
+        self.output_header.configure(bg=c["status_bg"])
+        self.output_title.configure(bg=c["status_bg"], fg=c["status_fg"])
+        self.output_close.configure(bg=c["status_bg"], fg=c["status_fg"])
+        self.output_text.configure(bg=c["bg"], fg=c["fg"], insertbackground=c["insert"])
+        
+        self.output_text.configure(state="normal")
+        self.output_text.delete("1.0", tk.END)
+        self.output_text.insert("1.0", msg)
+        self.output_text.configure(state="disabled")
+        self.output_frame.grid()
     def create_app_icon(self):
         try:
             icon = tk.PhotoImage(width=32, height=32)
@@ -1875,6 +1914,12 @@ class Notepad:
         self.create_app_icon()
         self._highlight_code()
         set_win_title_theme(self.root, self.dark_on)
+        if hasattr(self, "output_frame"):
+            self.output_frame.configure(bg=c["status_bg"])
+            self.output_header.configure(bg=c["status_bg"])
+            self.output_title.configure(bg=c["status_bg"], fg=c["status_fg"])
+            self.output_close.configure(bg=c["status_bg"], fg=c["status_fg"])
+            self.output_text.configure(bg=c["bg"], fg=c["fg"], insertbackground=c["insert"])
     def _auto_pair_char(self, event):
         if self.read_only_mode:
             return "break"
