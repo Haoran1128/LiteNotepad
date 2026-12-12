@@ -12,33 +12,94 @@ import tkinter as tk
 from tkinter import ttk, filedialog
 from tkinter import font as tkfont
 try:
-    import mistune
-except ImportError:
-    mistune = None
-try:
-    import pygments
-    from pygments import lex as pyg_lex
-    from pygments.lexers import (
-        get_lexer_for_filename, get_lexer_by_name, TextLexer,
-    )
-    from pygments.token import Token
-    from pygments.formatters import HtmlFormatter
-    from pygments.util import ClassNotFound
-    HAS_PYGMENTS = True
-except ImportError:
-    HAS_PYGMENTS = False
-try:
     import winreg
 except ImportError:
     winreg = None
-try:
-    import pywinstyles
-    HAS_PYWINSTYLES = True
-except ImportError:
-    HAS_PYWINSTYLES = False
+HAS_PYGMENTS = None
+PYG_MODULES = {}
+PYG_TOKEN_MAP = {}
+PYG_TAG_NAMES = [
+    "lang_keyword", "lang_class", "lang_func", "lang_builtin",
+    "lang_string", "lang_comment", "lang_number", "lang_op", "lang_punc"
+]
+def init_pygments():
+    global HAS_PYGMENTS, PYG_MODULES, PYG_TOKEN_MAP
+    if HAS_PYGMENTS is not None:
+        return HAS_PYGMENTS
+    try:
+        import pygments
+        from pygments import lex as pyg_lex
+        from pygments.lexers import get_lexer_for_filename, get_lexer_by_name, TextLexer
+        from pygments.token import Token
+        from pygments.formatters import HtmlFormatter
+        from pygments.util import ClassNotFound
+        from pygments import highlight as pyg_highlight
+        
+        PYG_MODULES.update({
+            "lex": pyg_lex,
+            "get_lexer_for_filename": get_lexer_for_filename,
+            "get_lexer_by_name": get_lexer_by_name,
+            "TextLexer": TextLexer,
+            "HtmlFormatter": HtmlFormatter,
+            "ClassNotFound": ClassNotFound,
+            "highlight": pyg_highlight,
+            "pygments": pygments,
+        })
+        PYG_TOKEN_MAP.update({
+            Token.Keyword:         "lang_keyword",
+            Token.Name.Class:      "lang_class",
+            Token.Name.Function:   "lang_func",
+            Token.Name.Builtin:    "lang_builtin",
+            Token.Literal.String:  "lang_string",
+            Token.Comment:         "lang_comment",
+            Token.Literal.Number:  "lang_number",
+            Token.Operator:        "lang_op",
+            Token.Punctuation:     "lang_punc",
+        })
+        HAS_PYGMENTS = True
+    except ImportError:
+        HAS_PYGMENTS = False
+    return HAS_PYGMENTS
+_mistune = None
+HAS_MISTUNE = None
+
+def get_mistune():
+    global _mistune, HAS_MISTUNE
+    if HAS_MISTUNE is None:
+        try:
+            import mistune
+            _mistune = mistune
+            HAS_MISTUNE = True
+        except ImportError:
+            HAS_MISTUNE = False
+    return _mistune if HAS_MISTUNE else None
+
+_pywinstyles = None
+HAS_PYWINSTYLES = None
+def get_pywinstyles():
+    global _pywinstyles, HAS_PYWINSTYLES
+    if HAS_PYWINSTYLES is None:
+        try:
+            import pywinstyles
+            _pywinstyles = pywinstyles
+            HAS_PYWINSTYLES = True
+        except ImportError:
+            HAS_PYWINSTYLES = False
+    return _pywinstyles if HAS_PYWINSTYLES else None
 from notepad_core import get_core, TAG_BY_ID
 APP_NAME = "Notepad"
-APP_VERSION = "2.1.XX"
+FILE_TYPES = [
+    ("All Supported Files", "*.txt;*.md;*.markdown;*.py;*.pyw;*.c;*.cpp;*.h;*.hpp;*.cc;*.cxx;*.hxx;*.java;*.js;*.ts;*.html;*.css;*.json;*.xml;*.yaml;*.yml;*.go;*.rs;*.sh;*.bat;*.ps1;*.sql;*.ini;*.log"),
+    ("Text Files (*.txt;*.log)", "*.txt;*.log"),
+    ("Markdown Files (*.md;*.markdown)", "*.md;*.markdown"),
+    ("Python Files (*.py;*.pyw)", "*.py;*.pyw"),
+    ("C/C++ Files (*.c;*.cpp;*.h;*.hpp;*.cc;*.cxx;*.hxx)", "*.c;*.cpp;*.h;*.hpp;*.cc;*.cxx;*.hxx"),
+    ("Web Files (*.html;*.css;*.js;*.ts;*.jsx;*.tsx)", "*.html;*.css;*.js;*.ts;*.jsx;*.tsx"),
+    ("Data/Config Files (*.json;*.xml;*.yaml;*.yml;*.ini;*.toml)", "*.json;*.xml;*.yaml;*.yml;*.ini;*.toml"),
+    ("Scripts (*.sh;*.bat;*.ps1;*.vbs)", "*.sh;*.bat;*.ps1;*.vbs"),
+    ("Other Languages (*.java;*.cs;*.go;*.rs;*.php;*.rb;*.swift;*.kt)", "*.java;*.cs;*.go;*.rs;*.php;*.rb;*.swift;*.kt"),
+    ("All Files (*.*)", "*.*"),
+]
 DEFAULT_FONT_SIZE = 12
 LARGE_FILE_THRESHOLD = 2 * 1024 * 1024
 CPP_EXTS = {".cpp", ".h", ".hpp", ".c", ".cc", ".cxx", ".hxx"}
@@ -56,18 +117,11 @@ DARK = {
     "lang_string":"#ce9178","lang_comment":"#6a9955","lang_number":"#b5cea8",
     "lang_op":"#d4d4d4","lang_punc":"#d4d4d4","lang_builtin":"#4ec9b0",
 }
-PYG_TOKEN_MAP = {
-    Token.Keyword:         "lang_keyword",
-    Token.Name.Class:      "lang_class",
-    Token.Name.Function:   "lang_func",
-    Token.Name.Builtin:    "lang_builtin",
-    Token.Literal.String:  "lang_string",
-    Token.Comment:         "lang_comment",
-    Token.Literal.Number:  "lang_number",
-    Token.Operator:        "lang_op",
-    Token.Punctuation:     "lang_punc",
-}
-PYG_TAG_NAMES = list(PYG_TOKEN_MAP.values())
+PYG_TOKEN_MAP = {}
+PYG_TAG_NAMES = [
+    "lang_keyword", "lang_class", "lang_func", "lang_builtin",
+    "lang_string", "lang_comment", "lang_number", "lang_op", "lang_punc"
+]
 POPULAR_LEXERS = [
     "text", "cpp", "c", "python", "java", "javascript", "typescript",
     "go", "rust", "csharp", "php", "ruby", "kotlin", "swift",
@@ -77,7 +131,10 @@ POPULAR_LEXERS = [
 ]
 PAIR_MAP = {'(': ')', '[': ']', '{': '}', '"': '"', "'": "'"}
 def set_win_title_theme(tk_win, is_dark: bool):
-    if not sys.platform == "win32" or not HAS_PYWINSTYLES:
+    if sys.platform != "win32":
+        return
+    pywinstyles = get_pywinstyles()
+    if not pywinstyles:
         return
     try:
         pywinstyles.apply_style(tk_win, "dark" if is_dark else "normal")
@@ -267,49 +324,6 @@ class ModernMessageBox(tk.Toplevel):
                 self.destroy()
             btn_widget, fn = create_flat_button(btns, text, callback, get_c)
             btn_widget.grid(row=0, column=btn_count-1-idx, sticky="ew", padx=3)
-class AboutDialog(tk.Toplevel):
-    def __init__(self, parent, dark=False):
-        super().__init__(parent)
-        self.title("About " + APP_NAME)
-        self.transient(parent)
-        self.resizable(False, False)
-        self.dark = dark
-        c = DARK if dark else LIGHT
-        self.configure(bg=c["bg"])
-        tk.Label(self, text=APP_NAME, bg=c["bg"], fg=c["fg"],
-                 font=("Segoe UI", 16, "bold")).pack(padx=32, pady=(22, 2))
-        tk.Label(self, text=f"Version {APP_VERSION}", bg=c["bg"],
-                 fg=c["status_fg"], font=("Segoe UI", 9)).pack(padx=32, pady=(0, 14))
-        desc = (
-            "A modern, lightweight text editor built with Python & Tkinter.\n"
-            "\n"
-            "Features:\n"
-            "     Dark / light theme with automatic system detection\n"
-            "     C++ syntax highlighting (optional native core for speed)\n"
-            "     Built-in compile & run for C/C++ using g++\n"
-            "     Markdown preview\n"
-            "     Find & replace with regex support\n"
-            "     Multi-window support\n"
-            "     Modern flat UI with DPI scaling\n"
-        )
-        tk.Label(self, text=desc, bg=c["bg"], fg=c["fg"],
-                 font=("Segoe UI", 9), justify="left", anchor="w"
-                 ).pack(padx=32, pady=(0, 18), anchor="w")
-        btn_frame = tk.Frame(self, bg=c["bg"])
-        btn_frame.pack(padx=32, pady=(0, 18), fill="x")
-        def get_c():
-            return DARK if self.dark else LIGHT
-        btn_ok, _ = create_flat_button(btn_frame, "OK", self.destroy, get_c)
-        btn_ok.pack(expand=True, fill="x", ipadx=24)
-        self.bind("<Escape>", lambda e: self.destroy())
-        self.bind("<Return>", lambda e: self.destroy())
-        self.update_idletasks()
-        w, h = self.winfo_width(), self.winfo_height()
-        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
-        self.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
-        self.grab_set()
-        self.wait_window()
 class EncodingSelectDialog(tk.Toplevel):
     def __init__(self, parent, dark=False):
         super().__init__(parent)
@@ -1370,7 +1384,7 @@ class Notepad:
             ("Indent", "Tab", self.indent_lines),
             ("Outdent", "Shift+Tab", self._remove_tab),
             ("Comment/Uncomment Line", "Ctrl+/", self.toggle_comment_lines, None,
-            lambda: not detect_cpp(self.filename)),
+            lambda: self.read_only_mode or not detect_cpp(self.filename)),
             None,
             ("Select All", "Ctrl+A", self.select_all)
         ]
@@ -1402,8 +1416,6 @@ class Notepad:
                 ("Export HTML...", "Ctrl+Shift+E", self.export_html),
                 None,
                 ("Unlock Edit", "", self.unlock_editing, None, lambda: not self.read_only_mode),
-                None,
-                ("About", "", self.show_about),
                 None,
                 ("Exit", "Ctrl+Q", self.on_close),
             ]
@@ -1940,9 +1952,6 @@ class Notepad:
                 break
         if count > 0:
             self.text.delete(f"{ln}.0", f"{ln}.{count}")
-    def show_about(self, event=None):
-        AboutDialog(self.root, dark=self.dark_on)
-        return "break"
     def _guard_edit(self, virtual_event):
         def handler(event=None):
             if self.read_only_mode:
@@ -2327,14 +2336,10 @@ class Notepad:
         if self.find_dialog and self.find_dialog.winfo_exists():
             self.find_dialog.destroy()
             self.find_dialog = None
+        
         path = filedialog.askopenfilename(
             title="Open File",
-            filetypes=[
-                ("Text Files (*.txt)", "*.txt"),
-                ("Markdown Files (*.md;*.markdown)", "*.md;*.markdown"),
-                ("C++ Files (*.cpp;*.h;*.hpp;*.c)", "*.cpp;*.h;*.hpp;*.c"),
-                ("All Files (*.*)", "*.*"),
-            ]
+            filetypes=FILE_TYPES
         )
         if not path:
             return "break"
@@ -2377,15 +2382,12 @@ class Notepad:
         initial = os.path.basename(self.filename) if self.filename else "Untitled.txt"
         cur_ext = os.path.splitext(self.filename)[1].lower() if self.filename else ""
         default_ext = cur_ext if cur_ext else ".txt"
+        
         path = filedialog.asksaveasfilename(
             title="Save As", defaultextension=default_ext,
-            filetypes=[
-                ("Text Files (*.txt)", "*.txt"),
-                ("Markdown Files (*.md;*.markdown)", "*.md;*.markdown"),
-                ("C++ Files (*.cpp;*.h;*.hpp;*.c)", "*.cpp;*.h;*.hpp;*.c"),
-                ("All Files (*.*)", "*.*"),
-            ],
-            initialfile=initial)
+            filetypes=FILE_TYPES,
+            initialfile=initial
+        )
         if not path:
             return False
         old, old_enc = self.filename, self.file_encoding
@@ -2395,12 +2397,10 @@ class Notepad:
             self.filename = old
             self.file_encoding = old_enc
             return False
-        self._set_read_only(False)
+        
         self._set_read_only(False)
         self._update_title()
         self._add_recent_file(self.filename)
-        return True
-        self._update_title()
         return True
     def on_close(self, event=None):
         if not self._confirm_discard():
@@ -2608,6 +2608,7 @@ class Notepad:
                                                 clear_hit_callback=self._clear_search_hit)
         return "break"
     def preview_markdown(self, event=None):
+        mistune = get_mistune()
         if mistune is None:
             ModernMessageBox(self.root, "Preview Error",
                              "mistune is not installed.\nRun: pip install mistune",
@@ -2668,27 +2669,26 @@ class Notepad:
         self.zoom(2 if event.delta > 0 else -2)
         return "break"
     def _get_lexer_for_file(self, filename):
-        if not HAS_PYGMENTS or not filename:
+        if not init_pygments() or not filename:
             return None
         if self._forced_lexer_name:
             try:
-                return get_lexer_by_name(
+                return PYG_MODULES["get_lexer_by_name"](
                     self._forced_lexer_name, stripnl=False, ensurenl=False)
-            except ClassNotFound:
+            except PYG_MODULES["ClassNotFound"]:
                 pass
         key = os.path.basename(filename).lower()
         if key in self._lexer_cache:
             return self._lexer_cache[key]
         try:
-            lexer = get_lexer_for_filename(
+            lexer = PYG_MODULES["get_lexer_for_filename"](
                 key, stripnl=False, ensurenl=False)
-        except ClassNotFound:
+        except PYG_MODULES["ClassNotFound"]:
             lexer = None
         except Exception:
             lexer = None
         self._lexer_cache[key] = lexer
         return lexer
-
     def _clear_syntax_tags(self):
         for t in ("cpp_keyword", "cpp_type", "cpp_comment", "cpp_string",
                   "cpp_number", "cpp_preproc") + tuple(PYG_TAG_NAMES):
@@ -2716,7 +2716,7 @@ class Notepad:
                 return
             except Exception:
                 pass
-        if not HAS_PYGMENTS:
+        if not init_pygments():
             return
         if not self.syntax_enabled:
             return
@@ -2727,10 +2727,9 @@ class Notepad:
             self._current_language = getattr(lexer, "name", "") or ""
         except Exception:
             self._current_language = ""
-
         pos = 0
         try:
-            for token, value in pyg_lex(content, lexer):
+            for token, value in PYG_MODULES["lex"](content, lexer):
                 if not value:
                     continue
                 tag_name = None
@@ -2759,7 +2758,7 @@ class Notepad:
             self.active_menu.refresh_states()
         self._dump_and_save_cfg()
     def change_language(self, event=None):
-        if not HAS_PYGMENTS:
+        if not init_pygments():
             ModernMessageBox(self.root, "Change Language",
                              "pygments is not installed.\nRun: pip install pygments",
                              dark=self.dark_on)
@@ -2856,9 +2855,8 @@ class Notepad:
     def new_app_window(self, event=None):
         if hasattr(self.root.master, "_new_editor"):
             self.root.master._new_editor()
-    @staticmethod
     def export_html(self, event=None):
-        if not HAS_PYGMENTS:
+        if not init_pygments():
             ModernMessageBox(self.root, "Export HTML",
                              "pygments is required.\nRun: pip install pygments",
                              dark=self.dark_on)
@@ -2880,22 +2878,18 @@ class Notepad:
         try:
             if self._forced_lexer_name:
                 try:
-                    lexer = get_lexer_by_name(self._forced_lexer_name,
-                                              stripnl=False, ensurenl=False)
-                except ClassNotFound:
-                    lexer = self._get_lexer_for_file(self.filename) or TextLexer()
+                    lexer = PYG_MODULES["get_lexer_by_name"](
+                        self._forced_lexer_name, stripnl=False, ensurenl=False)
+                except PYG_MODULES["ClassNotFound"]:
+                    lexer = self._get_lexer_for_file(self.filename) or PYG_MODULES["TextLexer"]()
             else:
-                lexer = self._get_lexer_for_file(self.filename) or TextLexer()
+                lexer = self._get_lexer_for_file(self.filename) or PYG_MODULES["TextLexer"]()
             style = "monokai" if self.dark_on else "default"
-            formatter = HtmlFormatter(
+            formatter = PYG_MODULES["HtmlFormatter"](
                 full=True, style=style, linenos=False, wrapcode=True,
                 noclasses=False,
             )
-            html = pygments.highlight(content, lexer, formatter) \
-                if hasattr(pygments, "highlight") else None
-            if html is None:
-                from pygments import highlight as pyg_highlight
-                html = pyg_highlight(content, lexer, formatter)
+            html = PYG_MODULES["highlight"](content, lexer, formatter)
             html = html.replace(
                 "</head>",
                 "<style>body{font-family:Consolas,'Courier New',monospace;"
