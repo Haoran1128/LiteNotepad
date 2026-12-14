@@ -416,4 +416,218 @@ EXPORT int* np_find_word(const char* text, const char* word, int* out_count) {
     memcpy(r, out.data(), out.size() * sizeof(int));
     return r;
 }
+EXPORT char* np_convert_case(const char* text, int mode, int* out_len) {
+    *out_len = 0;
+    if (!text) return nullptr;
+    std::string s(text);
+    if (mode == 0) {
+        for (auto& c : s) c = std::toupper((unsigned char)c);
+    } else if (mode == 1) {
+        for (auto& c : s) c = std::tolower((unsigned char)c);
+    } else if (mode == 2) {
+        bool start = true;
+        for (auto& c : s) {
+            if (start && std::isalpha((unsigned char)c)) {
+                c = std::toupper((unsigned char)c);
+                start = false;
+            } else if (c == '\n') {
+                start = true;
+            } else if (!std::isspace((unsigned char)c)) {
+                start = false;
+            }
+        }
+    } else if (mode == 3) {
+        bool new_word = true;
+        for (auto& c : s) {
+            if (std::isalnum((unsigned char)c)) {
+                c = new_word ? std::toupper((unsigned char)c) : std::tolower((unsigned char)c);
+                new_word = false;
+            } else {
+                new_word = true;
+            }
+        }
+    }
+    *out_len = (int)s.size();
+    char* r = (char*)malloc(s.size() + 1);
+    if (!r) return nullptr;
+    memcpy(r, s.data(), s.size());
+    r[s.size()] = '\0';
+    return r;
+}
+
+EXPORT char* np_add_line_numbers(const char* text, int start_num, int* out_len) {
+    *out_len = 0;
+    if (!text) return nullptr;
+    std::string res;
+    std::string s(text);
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t e = s.find('\n', pos);
+        if (e == std::string::npos) e = s.size();
+        res += std::to_string(start_num++) + ". ";
+        res += s.substr(pos, e - pos);
+        if (e < s.size()) res += '\n';
+        if (e >= s.size()) break;
+        pos = e + 1;
+    }
+    *out_len = (int)res.size();
+    char* r = (char*)malloc(res.size() + 1);
+    if (!r) return nullptr;
+    memcpy(r, res.data(), res.size());
+    r[res.size()] = '\0';
+    return r;
+}
+
+EXPORT char* np_remove_line_numbers(const char* text, int* out_len) {
+    *out_len = 0;
+    if (!text) return nullptr;
+    std::string res;
+    std::string s(text);
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t e = s.find('\n', pos);
+        if (e == std::string::npos) e = s.size();
+        std::string line = s.substr(pos, e - pos);
+        size_t first = line.find_first_not_of(" \t");
+        if (first != std::string::npos) {
+            size_t i = first;
+            while (i < line.size() && std::isdigit((unsigned char)line[i])) i++;
+            if (i < line.size() && line[i] == '.') {
+                i++;
+                if (i < line.size() && line[i] == ' ') i++;
+                line.erase(first, i - first);
+            }
+        }
+        res += line;
+        if (e < s.size()) res += '\n';
+        if (e >= s.size()) break;
+        pos = e + 1;
+    }
+    *out_len = (int)res.size();
+    char* r = (char*)malloc(res.size() + 1);
+    if (!r) return nullptr;
+    memcpy(r, res.data(), res.size());
+    r[res.size()] = '\0';
+    return r;
+}
+
+EXPORT char* np_get_indent(const char* line_text, int indent_size, int* out_len) {
+    *out_len = 0;
+    if (!line_text) return nullptr;
+    std::string line(line_text);
+    std::string indent = "";
+    size_t i = 0;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) {
+        indent += line[i];
+        i++;
+    }
+    std::string stripped = line.substr(i);
+    if (!stripped.empty() && stripped[0] == '}') {
+        if (indent.length() >= (size_t)indent_size) {
+            indent = indent.substr(0, indent.length() - indent_size);
+        }
+    }
+    size_t end = line.find_last_not_of(" \t\r\n");
+    if (end != std::string::npos && line[end] == '{') {
+        indent += std::string(indent_size, ' ');
+    }
+    *out_len = (int)indent.size();
+    char* r = (char*)malloc(indent.size() + 1);
+    if (!r) return nullptr;
+    memcpy(r, indent.data(), indent.size());
+    r[indent.size()] = '\0';
+    return r;
+}
 EXPORT void np_free(void* p) { free(p); }
+static std::vector<std::string> split_string_lines(const std::string& s) {
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t nl = s.find('\n', pos);
+        if (nl == std::string::npos) {
+            size_t len = s.size() - pos;
+            if (len > 0 && s[pos + len - 1] == '\r') len--;
+            lines.push_back(s.substr(pos, len));
+            break;
+        }
+        size_t len = nl - pos;
+        if (len > 0 && s[pos + len - 1] == '\r') len--;
+        lines.push_back(s.substr(pos, len));
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+EXPORT char* np_diff_text(const char* text1, const char* text2, int* out_len) {
+    *out_len = 0;
+    if (!text1 || !text2) return nullptr;
+    
+    std::vector<std::string> A = split_string_lines(text1);
+    std::vector<std::string> B = split_string_lines(text2);
+    
+    int N = A.size();
+    int M = B.size();
+    if ((int64_t)N * M > 20000000) return nullptr;
+    
+    if (N == 0 && M == 0) {
+        char* r = (char*)malloc(1);
+        if (!r) return nullptr;
+        r[0] = '\0';
+        return r;
+    }
+    std::vector<size_t> hashA(N), hashB(M);
+    std::hash<std::string> hasher;
+    for(int i = 0; i < N; ++i) hashA[i] = hasher(A[i]);
+    for(int j = 0; j < M; ++j) hashB[j] = hasher(B[j]);
+    std::vector<std::vector<short>> dp(N + 1, std::vector<short>(M + 1, 0));
+    for (int i = 1; i <= N; ++i) {
+        for (int j = 1; j <= M; ++j) {
+            if (hashA[i - 1] == hashB[j - 1]) {
+                dp[i][j] = dp[i - 1][j - 1] + 1;
+            } else {
+                int val1 = dp[i - 1][j];
+                int val2 = dp[i][j - 1];
+                dp[i][j] = (val1 > val2) ? val1 : val2;
+            }
+        }
+    }
+    
+    std::string out;
+    out.reserve(strlen(text1) + strlen(text2) + 1024);
+    
+    int i = N, j = M;
+    std::vector<std::pair<char, std::string>> result;
+    while (i > 0 && j > 0) {
+        if (hashA[i - 1] == hashB[j - 1]) {
+            result.push_back({' ', A[i - 1]});
+            i--; j--;
+        } else if (dp[i - 1][j] >= dp[i][j - 1]) {
+            result.push_back({'-', A[i - 1]});
+            i--;
+        } else {
+            result.push_back({'+', B[j - 1]});
+            j--;
+        }
+    }
+    while (i > 0) {
+        result.push_back({'-', A[i - 1]});
+        i--;
+    }
+    while (j > 0) {
+        result.push_back({'+', B[j - 1]});
+        j--;
+    }
+    for (auto it = result.rbegin(); it != result.rend(); ++it) {
+        out += it->first;
+        out += ' ';
+        out += it->second;
+        out += '\n';
+    }
+    
+    *out_len = (int)out.size();
+    char* r = (char*)malloc(out.size() + 1);
+    if (!r) { *out_len = 0; return nullptr; }
+    memcpy(r, out.data(), out.size()); 
+    r[out.size()] = '\0';
+    return r;
+}

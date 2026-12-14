@@ -24,6 +24,16 @@ class NotepadCore:
         lib.np_free.restype = None
         lib.np_free.argtypes = [ctypes.c_void_p]
         self.lib = lib
+        lib.np_diff_text.restype = P(ctypes.c_char)
+        lib.np_diff_text.argtypes = [C, C, P(I)]
+        lib.np_convert_case.restype = P(ctypes.c_char)
+        lib.np_convert_case.argtypes = [C, I, P(I)]
+        lib.np_add_line_numbers.restype = P(ctypes.c_char)
+        lib.np_add_line_numbers.argtypes = [C, I, P(I)]
+        lib.np_remove_line_numbers.restype = P(ctypes.c_char)
+        lib.np_remove_line_numbers.argtypes = [C, P(I)]
+        lib.np_get_indent.restype = P(ctypes.c_char)
+        lib.np_get_indent.argtypes = [C, I, P(I)]
     def read_file(self, path):
         enc_id = ctypes.c_int(0)
         line_ending = ctypes.c_int(0)
@@ -95,6 +105,50 @@ class NotepadCore:
             return []
         out = [(arr[i], arr[i + 1]) for i in range(0, n, 2)]
         self.lib.np_free(arr)
+        return out
+    def diff_text(self, text1, text2):
+        if not text1 and not text2: return ""
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_diff_text(text1.encode("utf-8"), text2.encode("utf-8"), ctypes.byref(n))
+        if not ptr: 
+            return None
+        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        self.lib.np_free(ptr)
+        return out
+    def convert_case(self, text, mode):
+        if not text: return text
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_convert_case(text.encode("utf-8"), mode, ctypes.byref(n))
+        if not ptr: return text
+        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        self.lib.np_free(ptr)
+        return out
+
+    def add_line_numbers(self, text, start_num=1):
+        if not text: return text
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_add_line_numbers(text.encode("utf-8"), start_num, ctypes.byref(n))
+        if not ptr: return text
+        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        self.lib.np_free(ptr)
+        return out
+
+    def remove_line_numbers(self, text):
+        if not text: return text
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_remove_line_numbers(text.encode("utf-8"), ctypes.byref(n))
+        if not ptr: return text
+        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        self.lib.np_free(ptr)
+        return out
+
+    def get_indent(self, line_text, indent_size):
+        if not line_text: return ""
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_get_indent(line_text.encode("utf-8"), indent_size, ctypes.byref(n))
+        if not ptr: return ""
+        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        self.lib.np_free(ptr)
         return out
 _core_instance = None
 _core_tried = False
