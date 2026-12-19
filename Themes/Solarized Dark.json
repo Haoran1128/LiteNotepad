@@ -1,0 +1,33 @@
+{
+  "name": "Solarized Dark",
+  "base": "dark",
+  "colors": {
+    "bg": "#002b36", "fg": "#839496", "insert": "#93a1a1",
+    "select_bg": "#073642", "select_fg": "#eee8d5",
+    "status_bg": "#073642", "status_fg": "#93a1a1",
+    "menu_bg": "#002b36", "menu_fg": "#93a1a1",
+    "active_bg": "#073642", "active_fg": "#eee8d5",
+    "btn_bg": "#073642", "btn_fg": "#93a1a1", "btn_active": "#586e75",
+    "entry_bg": "#073642", "entry_border": "#586e75", "border": "#586e75",
+    "line_num_bg": "#073642", "line_num_fg": "#586e75",
+    "caret_line": "#073642", "modified_bar": "#cb4b16",
+    "search_hit_bg": "#b58900", "search_hit_dark_bg": "#586e75",
+    "word_highlight_bg": "#073642",
+    "cpp_keyword": "#859900", "cpp_type": "#268bd2", "cpp_comment": "#586e75",
+    "cpp_string": "#2aa198", "cpp_number": "#d33682", "cpp_preproc": "#cb4b16",
+    "cpp_disabled": "#586e75",
+    "lang_keyword": "#859900", "lang_class": "#268bd2", "lang_func": "#268bd2",
+    "lang_builtin": "#268bd2", "lang_string": "#2aa198", "lang_comment": "#586e75",
+    "lang_number": "#d33682", "lang_op": "#859900", "lang_punc": "#839496",
+    "lang_variable": "#839496", "lang_tag": "#859900", "lang_attribute": "#268bd2",
+    "lang_regex": "#cb4b16", "lang_escape": "#cb4b16", "lang_decorator": "#268bd2",
+    "lang_heading": "#268bd2", "lang_bold": "#268bd2", "lang_italic": "#2aa198",
+    "titlebar_bg": "#073642", "titlebar_fg": "#93a1a1",
+    "notebook_bg": "#002b36", "notebook_border": "#586e75",
+    "notebook_tab_bg": "#073642", "notebook_tab_fg": "#93a1a1",
+    "notebook_tab_selected_bg": "#002b36", "notebook_tab_selected_fg": "#eee8d5",
+    "notebook_tab_active_bg": "#073642", "notebook_tab_active_fg": "#eee8d5",
+    "notebook_light": "#002b36", "notebook_dark": "#002b36", "notebook_trough": "#002b36"
+  },
+  "icon": { "bg_color": "#002b36", "paper_color": "#073642", "line_color": "#b58900" }
+}

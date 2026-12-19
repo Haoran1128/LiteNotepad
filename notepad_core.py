@@ -1,6 +1,32 @@
-import ctypes, os, sys, subprocess, shutil
-TAG_BY_ID = {0: "cpp_keyword", 1: "cpp_type", 2: "cpp_number", 3: "cpp_preproc", 4: "cpp_comment", 5: "cpp_string"}
+import ctypes, json, os, sys
+TAG_BY_ID = {
+    0: "cpp_keyword", 1: "cpp_type", 2: "cpp_number", 3: "cpp_preproc",
+    4: "cpp_comment", 5: "cpp_string",
+    6: "lang_keyword", 7: "lang_class", 8: "lang_func", 9: "lang_builtin",
+    10: "lang_string", 11: "lang_comment", 12: "lang_number",
+    13: "lang_op", 14: "lang_punc", 15: "lang_variable",
+    16: "lang_tag", 17: "lang_attribute", 18: "lang_regex",
+    19: "lang_escape", 20: "lang_decorator",
+    21: "lang_heading", 22: "lang_bold", 23: "lang_italic",
+    24: "cpp_disabled",
+    25: "lang_section", 26: "lang_type",
+}
 _ANSI_ENC = "mbcs" if sys.platform == "win32" else "latin-1"
+class NpLexerState(ctypes.Structure):
+    _fields_ = [
+        ("in_block_comment", ctypes.c_int),
+        ("in_raw_string", ctypes.c_int),
+        ("raw_delim", ctypes.c_char * 16),
+        ("raw_delim_len", ctypes.c_int),
+        ("string_quote", ctypes.c_int),
+        ("in_multi_string", ctypes.c_int),
+        ("preproc_depth", ctypes.c_int),
+        ("preproc_disabled", ctypes.c_int),
+        ("sub_lang", ctypes.c_int),
+        ("at_line_start", ctypes.c_int),
+        ("fold_depth", ctypes.c_int),
+        ("lang_id", ctypes.c_int),
+    ]
 class NotepadCore:
     def __init__(self, dll_path):
         lib = ctypes.CDLL(dll_path)
@@ -9,8 +35,26 @@ class NotepadCore:
         lib.np_read_file.argtypes = [C, P(I), P(I), P(I)]
         lib.np_cpp_highlight.restype = P(I)
         lib.np_cpp_highlight.argtypes = [C, P(I)]
+        lib.np_syntax_highlight.restype = P(I)
+        lib.np_syntax_highlight.argtypes = [C, C, C, P(I)]
+        lib.np_syntax_highlight_partial.restype = P(I)
+        lib.np_syntax_highlight_partial.argtypes = [
+            C, P(NpLexerState), C, C,
+            P(NpLexerState), I,
+            P(NpLexerState), P(I), P(I)
+        ]
+        lib.np_get_language_name.restype = C
+        lib.np_get_language_name.argtypes = [C, C]
         lib.np_find_all.restype = P(I)
         lib.np_find_all.argtypes = [C, C, I, I, P(I)]
+        lib.np_replace_all.restype = P(ctypes.c_char)
+        lib.np_replace_all.argtypes = [C, C, C, I, I, P(I), P(I)]
+        lib.np_find_in_files.restype = P(ctypes.c_char)
+        lib.np_find_in_files.argtypes = [C, C, I, I, C, I, I, P(I), P(I), P(I), P(I)]
+        lib.np_line_op.restype = P(ctypes.c_char)
+        lib.np_line_op.argtypes = [C, I, I, P(I), P(I)]
+        lib.np_export_html_body.restype = P(ctypes.c_char)
+        lib.np_export_html_body.argtypes = [C, C, C, ctypes.POINTER(ctypes.c_char_p), I, P(I)]
         lib.np_count_stats.restype = None
         lib.np_count_stats.argtypes = [C, P(ctypes.c_int64), P(ctypes.c_int64), P(ctypes.c_int64)]
         lib.np_sort_lines.restype = P(ctypes.c_char)
@@ -23,7 +67,6 @@ class NotepadCore:
         lib.np_find_word.argtypes = [C, C, P(I)]
         lib.np_free.restype = None
         lib.np_free.argtypes = [ctypes.c_void_p]
-        self.lib = lib
         lib.np_diff_text.restype = P(ctypes.c_char)
         lib.np_diff_text.argtypes = [C, C, P(I)]
         lib.np_convert_case.restype = P(ctypes.c_char)
@@ -34,6 +77,41 @@ class NotepadCore:
         lib.np_remove_line_numbers.argtypes = [C, P(I)]
         lib.np_get_indent.restype = P(ctypes.c_char)
         lib.np_get_indent.argtypes = [C, I, P(I)]
+        self.lib = lib
+        lib.np_macro_create.restype = ctypes.c_void_p
+        lib.np_macro_create.argtypes = []
+        lib.np_macro_destroy.restype = None
+        lib.np_macro_destroy.argtypes = [ctypes.c_void_p]
+        lib.np_macro_start.restype = None
+        lib.np_macro_start.argtypes = [ctypes.c_void_p]
+        lib.np_macro_stop.restype = None
+        lib.np_macro_stop.argtypes = [ctypes.c_void_p]
+        lib.np_macro_is_recording.restype = ctypes.c_int
+        lib.np_macro_is_recording.argtypes = [ctypes.c_void_p]
+        lib.np_macro_record_op.restype = None
+        lib.np_macro_record_op.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p
+        ]
+        lib.np_macro_compress.restype = None
+        lib.np_macro_compress.argtypes = [ctypes.c_void_p]
+        lib.np_macro_op_count.restype = ctypes.c_int
+        lib.np_macro_op_count.argtypes = [ctypes.c_void_p]
+        lib.np_macro_to_json.restype = ctypes.POINTER(ctypes.c_char)
+        lib.np_macro_to_json.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        lib.np_macro_from_json.restype = None
+        lib.np_macro_from_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.np_autocomplete.restype = P(ctypes.c_char)
+        lib.np_autocomplete.argtypes = [C, C, C, I, I, P(I)]
+        lib.np_find_matching_bracket.restype = P(I)
+        lib.np_find_matching_bracket.argtypes = [C, I, P(I)]
+        lib.np_macro_play.restype = ctypes.POINTER(ctypes.c_char)
+        lib.np_macro_play.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int)
+        ]
     def read_file(self, path):
         enc_id = ctypes.c_int(0)
         line_ending = ctypes.c_int(0)
@@ -41,33 +119,152 @@ class NotepadCore:
         ptr = self.lib.np_read_file(path.encode("utf-8"), ctypes.byref(enc_id), ctypes.byref(line_ending), ctypes.byref(n))
         if not ptr:
             return None, "utf-8", "UTF-8", "LF"
-        content = ctypes.string_at(ptr, n.value).decode("utf-8")
+        content = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         enc_map = {0: ("utf-8", "UTF-8"), 1: (_ANSI_ENC, "System ANSI"), 2: ("utf-16", "UTF-16"), 3: ("utf-8-sig", "UTF-8")}
         enc, disp = enc_map.get(enc_id.value, ("utf-8", "UTF-8"))
         le = "CRLF" if line_ending.value == 1 else "LF"
         return content, enc, disp, le
+    def syntax_highlight(self, text, filename="", forced_lang=""):
+        if not text:
+            return []
+        try:
+            cnt = ctypes.c_int(0)
+            arr = self.lib.np_syntax_highlight(
+                text.encode("utf-8"),
+                (filename or "").encode("utf-8"),
+                (forced_lang or "").encode("utf-8"),
+                ctypes.byref(cnt)
+            )
+            if not arr:
+                return []
+            n = cnt.value
+            out = [(arr[i], arr[i + 1], arr[i + 2]) for i in range(0, n, 3)]
+            self.lib.np_free(arr)
+            return out
+        except Exception:
+            return []
+    def syntax_highlight_partial(self, text, start_state, filename="", forced_lang="", max_lines=10000):
+        if not text:
+            return [], start_state, []
+        try:
+            max_lines = max(2, int(max_lines))
+            out_states = (NpLexerState * max_lines)()
+            end_state = NpLexerState()
+            line_count = ctypes.c_int(0)
+            cnt = ctypes.c_int(0)
+            arr = self.lib.np_syntax_highlight_partial(
+                text.encode("utf-8"),
+                ctypes.byref(start_state),
+                (filename or "").encode("utf-8"),
+                (forced_lang or "").encode("utf-8"),
+                out_states, max_lines,
+                ctypes.byref(end_state),
+                ctypes.byref(line_count),
+                ctypes.byref(cnt)
+            )
+            new_states = [out_states[i] for i in range(min(line_count.value, max_lines))]
+            ranges = []
+            if arr:
+                n = cnt.value
+                ranges = [(arr[i], arr[i + 1], arr[i + 2], arr[i + 3]) for i in range(0, n, 4)]
+                self.lib.np_free(arr)
+            return ranges, end_state, new_states
+        except Exception:
+            return [], start_state, []
+    def get_language_name(self, filename="", forced_lang=""):
+        try:
+            res = self.lib.np_get_language_name(
+                (filename or "").encode("utf-8"),
+                (forced_lang or "").encode("utf-8")
+            )
+            if res:
+                return res.decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return ""
     def cpp_highlight(self, text):
-        if not text: return []
-        cnt = ctypes.c_int(0)
-        arr = self.lib.np_cpp_highlight(text.encode("utf-8"), ctypes.byref(cnt))
-        if not arr: return []
-        n = cnt.value
-        out = [(arr[i], arr[i + 1], arr[i + 2]) for i in range(0, n, 3)]
-        self.lib.np_free(arr)
-        return out
+        return self.syntax_highlight(text, "file.cpp", "cpp")
     def find_all(self, text, pattern, use_regex=False, match_case=False):
         if not text or not pattern: return None
         cnt = ctypes.c_int(0)
-        arr = self.lib.np_find_all(text.encode("utf-8"), pattern.encode("utf-8"), 1 if use_regex else 0, 1 if match_case else 0, ctypes.byref(cnt))
-        if not arr:
-            return None
+        arr = self.lib.np_find_all(text.encode("utf-8"), pattern.encode("utf-8"),
+                                   1 if use_regex else 0, 1 if match_case else 0, ctypes.byref(cnt))
+        if not arr: return None
         n = cnt.value
         if n == 0:
             self.lib.np_free(arr)
             return []
         out = [(arr[i], arr[i + 1]) for i in range(0, n, 2)]
         self.lib.np_free(arr)
+        return out
+    def replace_all(self, text, pattern, replacement, use_regex=False, match_case=False):
+        if not text or not pattern:
+            return None, 0
+        cnt = ctypes.c_int(0)
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_replace_all(
+            text.encode("utf-8"), pattern.encode("utf-8"), (replacement or "").encode("utf-8"),
+            1 if use_regex else 0, 1 if match_case else 0, ctypes.byref(cnt), ctypes.byref(n)
+        )
+        if not ptr:
+            return None, 0
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        return out, cnt.value
+    def find_in_files(self, root_dir, pattern, use_regex=False, match_case=False, include_exts="", recursive=True, max_results=10000):
+        if not root_dir or not pattern:
+            return None
+        scanned = ctypes.c_int(0)
+        matched = ctypes.c_int(0)
+        truncated = ctypes.c_int(0)
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_find_in_files(
+            root_dir.encode("utf-8"), pattern.encode("utf-8"),
+            1 if use_regex else 0, 1 if match_case else 0,
+            (include_exts or "").encode("utf-8"),
+            1 if recursive else 0, int(max_results),
+            ctypes.byref(scanned), ctypes.byref(matched), ctypes.byref(truncated), ctypes.byref(n)
+        )
+        if not ptr:
+            return None, scanned.value, matched.value, bool(truncated.value)
+        raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        try:
+            data = json.loads(raw)
+            matches = data.get("matches", [])
+        except Exception:
+            matches = []
+        return matches, scanned.value, matched.value, bool(truncated.value)
+    def line_op(self, text, line, op):
+        if text is None:
+            return None, line
+        nl = ctypes.c_int(line)
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_line_op(text.encode("utf-8"), int(line), int(op), ctypes.byref(nl), ctypes.byref(n))
+        if not ptr:
+            return None, line
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        return out, nl.value
+    def export_html_body(self, text, filename="", forced_lang="", colors=None):
+        if text is None:
+            return ""
+        if not colors:
+            colors = [None] * 27
+        arr = (ctypes.c_char_p * len(colors))()
+        for i in range(len(colors)):
+            v = colors[i] if i < len(colors) else None
+            arr[i] = v.encode("utf-8") if v else None
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_export_html_body(
+            text.encode("utf-8"), (filename or "").encode("utf-8"), (forced_lang or "").encode("utf-8"),
+            arr, len(colors), ctypes.byref(n)
+        )
+        if not ptr:
+            return ""
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
         return out
     def count_stats(self, text):
         c = ctypes.c_int64(); l = ctypes.c_int64(); w = ctypes.c_int64()
@@ -77,21 +274,21 @@ class NotepadCore:
         n = ctypes.c_int(0)
         ptr = self.lib.np_sort_lines(text.encode("utf-8"), 1 if ascending else 0, 1 if ignore_case else 0, ctypes.byref(n))
         if not ptr: return text
-        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out
     def remove_duplicate_lines(self, text):
         n = ctypes.c_int(0)
         ptr = self.lib.np_remove_duplicate_lines(text.encode("utf-8"), ctypes.byref(n))
         if not ptr: return text
-        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out
     def toggle_comment(self, text):
         n = ctypes.c_int(0)
         ptr = self.lib.np_toggle_comment(text.encode("utf-8"), ctypes.byref(n))
         if not ptr: return text
-        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out
     def find_word(self, text, word):
@@ -110,9 +307,8 @@ class NotepadCore:
         if not text1 and not text2: return ""
         n = ctypes.c_int(0)
         ptr = self.lib.np_diff_text(text1.encode("utf-8"), text2.encode("utf-8"), ctypes.byref(n))
-        if not ptr: 
-            return None
-        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        if not ptr: return None
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out
     def convert_case(self, text, mode):
@@ -120,71 +316,140 @@ class NotepadCore:
         n = ctypes.c_int(0)
         ptr = self.lib.np_convert_case(text.encode("utf-8"), mode, ctypes.byref(n))
         if not ptr: return text
-        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out
-
     def add_line_numbers(self, text, start_num=1):
         if not text: return text
         n = ctypes.c_int(0)
         ptr = self.lib.np_add_line_numbers(text.encode("utf-8"), start_num, ctypes.byref(n))
         if not ptr: return text
-        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out
-
     def remove_line_numbers(self, text):
         if not text: return text
         n = ctypes.c_int(0)
         ptr = self.lib.np_remove_line_numbers(text.encode("utf-8"), ctypes.byref(n))
         if not ptr: return text
-        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out
-
     def get_indent(self, line_text, indent_size):
         if not line_text: return ""
         n = ctypes.c_int(0)
         ptr = self.lib.np_get_indent(line_text.encode("utf-8"), indent_size, ctypes.byref(n))
         if not ptr: return ""
-        out = ctypes.string_at(ptr, n.value).decode("utf-8")
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out
+    def autocomplete(self, text, filename="", forced_lang="", cursor_pos=0, max_results=60):
+        if not text:
+            return []
+        try:
+            cnt = ctypes.c_int(0)
+            ptr = self.lib.np_autocomplete(
+                text.encode("utf-8"),
+                (filename or "").encode("utf-8"),
+                (forced_lang or "").encode("utf-8"),
+                int(cursor_pos), int(max_results), ctypes.byref(cnt)
+            )
+            if not ptr:
+                return []
+            s = ctypes.string_at(ptr).decode("utf-8", errors="replace")
+            self.lib.np_free(ptr)
+            return [w for w in s.split("\n") if w]
+        except Exception:
+            return []
+
+    def find_matching_bracket(self, text, cursor_pos):
+        if not text:
+            return None
+        try:
+            cnt = ctypes.c_int(0)
+            arr = self.lib.np_find_matching_bracket(text.encode("utf-8"), int(cursor_pos), ctypes.byref(cnt))
+            if not arr:
+                return None
+            res = (arr[0], arr[1]) if cnt.value >= 2 else None
+            self.lib.np_free(arr)
+            return res
+        except Exception:
+            return None
+
+    def macro_create(self):
+        return self.lib.np_macro_create()
+    def macro_destroy(self, handle):
+        if handle:
+            self.lib.np_macro_destroy(handle)
+    def macro_start(self, handle):
+        self.lib.np_macro_start(handle)
+    def macro_stop(self, handle):
+        self.lib.np_macro_stop(handle)
+    def macro_is_recording(self, handle):
+        return bool(self.lib.np_macro_is_recording(handle))
+    def macro_record_op(self, handle, op_type, index="", start="", end="", text=""):
+        def b(s):
+            return s.encode("utf-8") if s else b""
+        self.lib.np_macro_record_op(
+            handle,
+            b(op_type), b(index), b(start), b(end), b(text)
+        )
+    def macro_compress(self, handle):
+        self.lib.np_macro_compress(handle)
+    def macro_op_count(self, handle):
+        return self.lib.np_macro_op_count(handle)
+    def macro_to_json(self, handle):
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_macro_to_json(handle, ctypes.byref(n))
+        if not ptr:
+            return ""
+        s = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        return s
+    def macro_from_json(self, handle, js):
+        self.lib.np_macro_from_json(handle, js.encode("utf-8"))
+    def macro_play(self, handle, text, count=1):
+        n = ctypes.c_int(0)
+        cur = ctypes.c_int(0)
+        ss = ctypes.c_int(0)
+        se = ctypes.c_int(0)
+        hs = ctypes.c_int(0)
+        ptr = self.lib.np_macro_play(
+            handle, text.encode("utf-8"), int(count),
+            ctypes.byref(n), ctypes.byref(cur),
+            ctypes.byref(ss), ctypes.byref(se), ctypes.byref(hs)
+        )
+        if not ptr:
+            return None
+        s = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        return s, cur.value, ss.value, se.value, bool(hs.value)
 _core_instance = None
-_core_tried = False
+_core_error = None
 def _find_dll_path():
     base = os.path.dirname(os.path.abspath(__file__))
-    for name in ("notepad_core.dll", "libnotepad_core.so"):
+    for name in ("notepad_core.dll", "libnotepad_core.so", "notepad_core.so", "notepad_core.dylib"):
         p = os.path.join(base, name)
-        if os.path.exists(p): return p
+        if os.path.exists(p):
+            return p
     return None
-def _try_build(src_path, out_path):
-    if not shutil.which("g++") and not shutil.which("clang++"): return False
-    for compiler in ("g++", "clang++"):
-        if not shutil.which(compiler): continue
-        try:
-            subprocess.run([compiler, "-std=c++17", "-O2", "-shared", "-static-libgcc", "-static-libstdc++", "-o", out_path, src_path], check=True, capture_output=True, timeout=120)
-            return True
-        except Exception:
-            continue
-    return False
 def get_core():
-    global _core_instance, _core_tried
-    if _core_tried: return _core_instance
-    _core_tried = True
+    global _core_instance, _core_error
+    if _core_instance is not None:
+        return _core_instance
+    if _core_error is not None:
+        raise _core_error
+    dll = _find_dll_path()
+    if not dll:
+        _core_error = RuntimeError(
+            "Native core library not found.\n"
+            "Please build notepad_core.dll and place it next to Notepad.py."
+        )
+        raise _core_error
     try:
-        dll = _find_dll_path()
-        if not dll:
-            src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notepad_core.cpp")
-            if os.path.exists(src):
-                dll = os.path.join(os.path.dirname(src), "notepad_core.dll" if sys.platform == "win32" else "libnotepad_core.so")
-                if _try_build(src, dll):
-                    pass
-                else:
-                    return None
-            else:
-                return None
         _core_instance = NotepadCore(dll)
-    except Exception:
-        _core_instance = None
+    except Exception as e:
+        _core_error = RuntimeError(f"Failed to load native core library:\n{dll}\n{e}")
+        raise _core_error
+
     return _core_instance

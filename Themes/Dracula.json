@@ -1,0 +1,33 @@
+{
+  "name": "Dracula",
+  "base": "dark",
+  "colors": {
+    "bg": "#282a36", "fg": "#f8f8f2", "insert": "#f8f8f2",
+    "select_bg": "#44475a", "select_fg": "#f8f8f2",
+    "status_bg": "#21222c", "status_fg": "#f8f8f2",
+    "menu_bg": "#282a36", "menu_fg": "#f8f8f2",
+    "active_bg": "#44475a", "active_fg": "#f8f8f2",
+    "btn_bg": "#44475a", "btn_fg": "#f8f8f2", "btn_active": "#6272a4",
+    "entry_bg": "#21222c", "entry_border": "#44475a", "border": "#44475a",
+    "line_num_bg": "#21222c", "line_num_fg": "#6272a4",
+    "caret_line": "#44475a", "modified_bar": "#ffb86c",
+    "search_hit_bg": "#f1fa8c", "search_hit_dark_bg": "#6272a4",
+    "word_highlight_bg": "#44475a",
+    "cpp_keyword": "#ff79c6", "cpp_type": "#8be9fd", "cpp_comment": "#6272a4",
+    "cpp_string": "#f1fa8c", "cpp_number": "#bd93f9", "cpp_preproc": "#ff79c6",
+    "cpp_disabled": "#6272a4",
+    "lang_keyword": "#ff79c6", "lang_class": "#8be9fd", "lang_func": "#50fa7b",
+    "lang_builtin": "#8be9fd", "lang_string": "#f1fa8c", "lang_comment": "#6272a4",
+    "lang_number": "#bd93f9", "lang_op": "#ff79c6", "lang_punc": "#f8f8f2",
+    "lang_variable": "#f8f8f2", "lang_tag": "#ff79c6", "lang_attribute": "#50fa7b",
+    "lang_regex": "#ffb86c", "lang_escape": "#ffb86c", "lang_decorator": "#50fa7b",
+    "lang_heading": "#bd93f9", "lang_bold": "#ffb86c", "lang_italic": "#8be9fd",
+    "titlebar_bg": "#21222c", "titlebar_fg": "#f8f8f2",
+    "notebook_bg": "#282a36", "notebook_border": "#44475a",
+    "notebook_tab_bg": "#21222c", "notebook_tab_fg": "#f8f8f2",
+    "notebook_tab_selected_bg": "#282a36", "notebook_tab_selected_fg": "#ffffff",
+    "notebook_tab_active_bg": "#44475a", "notebook_tab_active_fg": "#ffffff",
+    "notebook_light": "#282a36", "notebook_dark": "#282a36", "notebook_trough": "#282a36"
+  },
+  "icon": { "bg_color": "#282a36", "paper_color": "#44475a", "line_color": "#bd93f9" }
+}
