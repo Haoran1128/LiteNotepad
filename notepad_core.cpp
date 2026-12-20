@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <unordered_set>
 #include <unordered_map>
+#include <map>
 #include <string_view>
 
 #ifdef _WIN32
@@ -1838,6 +1839,36 @@ EXPORT const char* np_get_language_name(const char* filename, const char* forced
     }
 }
 
+EXPORT int np_language_capabilities(const char* filename, const char* forced_lang) {
+    std::string fn = filename ? filename : "";
+    std::string fl = forced_lang ? forced_lang : "";
+    std::string lfl = np_to_lower(fl);
+    if (lfl == "auto" || lfl == "auto (by file extension)" || lfl == "text_only") fl.clear();
+    NpLangId lang = np_detect_lang(fn, fl);
+    if (lang == NP_LANG_TEXT) return 0;
+    int mask = 1;
+    if (lang != NP_LANG_MARKDOWN && lang != NP_LANG_DIFF) mask |= 4;
+    switch (lang) {
+        case NP_LANG_CPP:
+        case NP_LANG_PYTHON:
+        case NP_LANG_JS:
+        case NP_LANG_JAVA:
+        case NP_LANG_SWIFT:
+        case NP_LANG_GO:
+        case NP_LANG_RUST:
+        case NP_LANG_PHP:
+        case NP_LANG_RUBY:
+        case NP_LANG_LUA:
+        case NP_LANG_SHELL:
+        case NP_LANG_BATCH:
+            mask |= 2;
+            break;
+        default:
+            break;
+    }
+    return mask;
+}
+
 EXPORT int* np_syntax_highlight_partial(
     const char* text,
     const NpLexerState* start_state,
@@ -1852,8 +1883,22 @@ EXPORT int* np_syntax_highlight_partial(
     if (out_count) *out_count = 0;
     if (out_line_count) *out_line_count = 0;
     if (!text || !start_state) return nullptr;
-    std::string src(text);
-    if (src.size() > 8 * 1024 * 1024) return nullptr;
+    std::string full_src(text);
+    if (full_src.size() > 8 * 1024 * 1024) return nullptr;
+    size_t scan_end = full_src.size();
+    if (out_states && out_states_cap > 0) {
+        int seen = 0;
+        for (size_t i = 0; i < full_src.size(); i++) {
+            if (full_src[i] == '\n') {
+                seen++;
+                if (seen >= out_states_cap) {
+                    scan_end = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+    std::string src = (scan_end == full_src.size()) ? full_src : full_src.substr(0, scan_end);
 
     std::string fn = filename ? filename : "";
     std::string fl = forced_lang ? forced_lang : "";
@@ -1865,7 +1910,8 @@ EXPORT int* np_syntax_highlight_partial(
 
     NpLexerState st = *start_state;
     st.lang_id = (int)lang;
-    st.at_line_start = 1;
+    if (!(st.in_block_comment || st.in_raw_string || st.in_multi_string))
+        st.at_line_start = 1;
 
     std::vector<NpRangeEx> ranges;
     std::vector<NpLexerState> line_states;
@@ -2032,7 +2078,6 @@ EXPORT int* np_find_all(const char* text, const char* pattern, int use_regex, in
     std::string src(text), pat(pattern);
     std::vector<std::pair<size_t, size_t>> ms;
     if (use_regex) {
-        if (src.size() > 8 * 1024 * 1024) return nullptr;
         std::regex re;
         if (!np_compile_regex(pat, match_case != 0, re)) return nullptr;
         try { np_regex_matches_re(src.data(), src.size(), re, ms); } catch (...) { return nullptr; }
@@ -2062,24 +2107,60 @@ EXPORT int* np_find_all(const char* text, const char* pattern, int use_regex, in
 
 template <typename Iter>
 static void np_expand_replacement(const std::string& repl, const std::match_results<Iter>& m, std::string& out) {
+    bool case_upper = false;
+    bool case_lower = false;
+    bool next_upper = false;
+    bool next_lower = false;
+
+    auto emit_char = [&](char ch) {
+        unsigned char uc = (unsigned char)ch;
+        if (next_upper) {
+            if (uc >= 'a' && uc <= 'z') ch = (char)(uc - 'a' + 'A');
+            next_upper = false;
+            next_lower = false;
+        } else if (next_lower) {
+            if (uc >= 'A' && uc <= 'Z') ch = (char)(uc - 'A' + 'a');
+            next_lower = false;
+            next_upper = false;
+        } else if (case_upper) {
+            if (uc >= 'a' && uc <= 'z') ch = (char)(uc - 'a' + 'A');
+        } else if (case_lower) {
+            if (uc >= 'A' && uc <= 'Z') ch = (char)(uc - 'A' + 'a');
+        }
+        out += ch;
+    };
+    auto emit_string = [&](const std::string& s) {
+        for (char ch : s) emit_char(ch);
+    };
+    auto emit_iter = [&](Iter first, Iter last) {
+        for (Iter p = first; p != last; ++p) emit_char(*p);
+    };
+
     for (size_t i = 0; i < repl.size(); i++) {
         char c = repl[i];
         if ((c == '$' || c == '\\') && i + 1 < repl.size()) {
             char nx = repl[i + 1];
-            if (nx == '$') { out += '$'; i++; continue; }
-            if (c == '$' && nx == '&') { out += m[0].str(); i++; continue; }
+            if (c == '\\') {
+                if (nx == 'U') { case_upper = true; case_lower = false; i++; continue; }
+                if (nx == 'L') { case_lower = true; case_upper = false; i++; continue; }
+                if (nx == 'u') { next_upper = true; next_lower = false; i++; continue; }
+                if (nx == 'l') { next_lower = true; next_upper = false; i++; continue; }
+                if (nx == 'E') { case_upper = false; case_lower = false; next_upper = false; next_lower = false; i++; continue; }
+            }
+            if (nx == '$') { emit_char('$'); i++; continue; }
+            if (c == '$' && nx == '&') { emit_string(m[0].str()); i++; continue; }
             if (nx >= '0' && nx <= '9') {
                 size_t gi = (size_t)(nx - '0');
-                if (gi < m.size() && m[gi].matched) out.append(m[gi].first, m[gi].second);
+                if (gi < m.size() && m[gi].matched) emit_iter(m[gi].first, m[gi].second);
                 i++; continue;
             }
             if (c == '\\' && (nx == 'n' || nx == 't' || nx == 'r')) {
-                out += (nx == 'n') ? '\n' : (nx == 't' ? '\t' : '\r');
+                emit_char((nx == 'n') ? '\n' : (nx == 't' ? '\t' : '\r'));
                 i++; continue;
             }
-            if (c == '\\' && nx == '\\') { out += '\\'; i++; continue; }
+            if (c == '\\' && nx == '\\') { emit_char('\\'); i++; continue; }
         }
-        out += c;
+        emit_char(c);
     }
 }
 
@@ -2149,6 +2230,1147 @@ static std::string np_to_lower_str(const std::string& s) {
     std::string r = s;
     for (size_t i = 0; i < r.size(); i++) r[i] = (char)std::tolower((unsigned char)r[i]);
     return r;
+}
+
+struct NpSymTok {
+    std::string s;
+    int line;
+    bool ident;
+};
+
+struct NpSymItem {
+    std::string name;
+    std::string kind;
+    std::string detail;
+    int line;
+    int depth;
+};
+
+enum NpSymFamily {
+    NP_SF_NONE = 0,
+    NP_SF_CPP,
+    NP_SF_JS,
+    NP_SF_JAVA,
+    NP_SF_SWIFT,
+    NP_SF_RUST,
+    NP_SF_PHP,
+    NP_SF_GO
+};
+
+static bool np_sym_ident_start(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static bool np_sym_ident_char(unsigned char c) {
+    return np_sym_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static NpSymFamily np_sym_family(NpLangId lang) {
+    switch (lang) {
+        case NP_LANG_CPP: return NP_SF_CPP;
+        case NP_LANG_JS: return NP_SF_JS;
+        case NP_LANG_JAVA: return NP_SF_JAVA;
+        case NP_LANG_SWIFT: return NP_SF_SWIFT;
+        case NP_LANG_RUST: return NP_SF_RUST;
+        case NP_LANG_PHP: return NP_SF_PHP;
+        case NP_LANG_GO: return NP_SF_GO;
+        default: return NP_SF_NONE;
+    }
+}
+
+static std::vector<std::string> np_sym_split_lines(const std::string& src) {
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= src.size()) {
+        size_t e = src.find('\n', pos);
+        if (e == std::string::npos) {
+            std::string line = src.substr(pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(line);
+            break;
+        }
+        std::string line = src.substr(pos, e - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+        pos = e + 1;
+    }
+    return lines;
+}
+
+static std::vector<NpSymTok> np_sym_lex(const std::string& src, NpSymFamily fam) {
+    std::vector<NpSymTok> out;
+    size_t i = 0, n = src.size();
+    int line = 1;
+    bool line_start = true;
+    auto last_allows_regex = [&]() -> bool {
+        if (out.empty()) return true;
+        const NpSymTok& back = out.back();
+        if (back.ident) {
+            std::string lw = np_to_lower_str(back.s);
+            return lw == "return" || lw == "case" || lw == "throw" || lw == "typeof" ||
+                   lw == "instanceof" || lw == "in" || lw == "of" || lw == "new" ||
+                   lw == "delete" || lw == "void" || lw == "await" || lw == "yield" ||
+                   lw == "else" || lw == "do";
+        }
+        const std::string& p = back.s;
+        return p == "(" || p == "[" || p == "{" || p == "," || p == ";" || p == ":" ||
+               p == "=" || p == "==" || p == "!=" || p == "=>" || p == "!" || p == "&&" ||
+               p == "||" || p == "?" || p == "+" || p == "-" || p == "*" || p == "%" ||
+               p == "&" || p == "|" || p == "^" || p == "~" || p == "<" || p == ">";
+    };
+    while (i < n) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\r') { i++; continue; }
+        if (c == '\n') { line++; line_start = true; i++; continue; }
+        if (c == ' ' || c == '\t' || c == '\f' || c == '\v') { i++; continue; }
+        if (line_start && c == '#') {
+            if (fam == NP_SF_CPP || fam == NP_SF_PHP || fam == NP_SF_JAVA) {
+                while (i < n && src[i] != '\n') i++;
+                continue;
+            }
+        }
+        line_start = false;
+        if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+            while (i < n && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
+                if (src[i] == '\n') line++;
+                i++;
+            }
+            if (i + 1 < n) i += 2; else i = n;
+            continue;
+        }
+        if (fam == NP_SF_PHP && c == '#') {
+            while (i < n && src[i] != '\n') i++;
+            continue;
+        }
+        if (fam == NP_SF_JS && c == '/' && last_allows_regex()) {
+            size_t j = i + 1;
+            bool in_class = false, ok = false;
+            while (j < n) {
+                char ch = src[j];
+                if (ch == '\n' || ch == '\r') break;
+                if (ch == '\\') { j += 2; continue; }
+                if (ch == '[') in_class = true;
+                else if (ch == ']') in_class = false;
+                else if (ch == '/' && !in_class) { j++; ok = true; break; }
+                j++;
+            }
+            if (ok) {
+                while (j < n && ((src[j] >= 'a' && src[j] <= 'z') || (src[j] >= 'A' && src[j] <= 'Z'))) j++;
+                i = j;
+                continue;
+            }
+        }
+        if (fam == NP_SF_CPP && c == 'R' && i + 1 < n && src[i + 1] == '"') {
+            size_t j = i + 2;
+            std::string delim;
+            while (j < n && src[j] != '(' && src[j] != '\n' && delim.size() <= 16) {
+                delim += src[j];
+                j++;
+            }
+            if (j < n && src[j] == '(') {
+                std::string endmark = ")" + delim + "\"";
+                size_t pos = src.find(endmark, j + 1);
+                if (pos != std::string::npos) {
+                    for (size_t k = i; k < pos + endmark.size() && k < n; k++) {
+                        if (src[k] == '\n') line++;
+                    }
+                    i = pos + endmark.size();
+                    continue;
+                }
+            }
+        }
+        if ((fam == NP_SF_JS || fam == NP_SF_GO) && c == '`') {
+            i++;
+            while (i < n) {
+                if (src[i] == '\\' && fam == NP_SF_JS) { i += 2; continue; }
+                if (src[i] == '`') { i++; break; }
+                if (src[i] == '\n') line++;
+                i++;
+            }
+            continue;
+        }
+        if (c == '"' || (c == '\'' && fam != NP_SF_RUST)) {
+            char q = (char)c;
+            i++;
+            while (i < n) {
+                if (src[i] == '\\') {
+                    if (i + 1 < n && src[i + 1] == '\n') line++;
+                    i += 2;
+                    continue;
+                }
+                if (src[i] == q) { i++; break; }
+                if (src[i] == '\n') { line++; break; }
+                i++;
+            }
+            continue;
+        }
+        if (fam == NP_SF_RUST && c == '\'') {
+            if (i + 2 < n && src[i + 2] == '\'' && src[i + 1] != '\\') { i += 3; continue; }
+            if (i + 3 < n && src[i + 1] == '\\' && src[i + 3] == '\'') { i += 4; continue; }
+            out.push_back({"'", line, false});
+            i++;
+            continue;
+        }
+        if (np_sym_ident_start(c) || c >= 0x80) {
+            size_t j = i;
+            while (j < n && (np_sym_ident_char((unsigned char)src[j]) || (unsigned char)src[j] >= 0x80)) j++;
+            out.push_back({src.substr(i, j - i), line, true});
+            i = j;
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            size_t j = i;
+            while (j < n && (std::isalnum((unsigned char)src[j]) || src[j] == '_' || src[j] == '.')) j++;
+            i = j;
+            continue;
+        }
+        if (i + 1 < n) {
+            char a = src[i], b = src[i + 1];
+            if ((a == '=' && b == '>') || (a == ':' && b == ':') || (a == '-' && b == '>') ||
+                (a == '=' && b == '=') || (a == '!' && b == '=') || (a == '<' && b == '=') ||
+                (a == '>' && b == '=') || (a == '+' && b == '=') || (a == '-' && b == '=') ||
+                (a == '*' && b == '=') || (a == '/' && b == '=') || (a == '%' && b == '=') ||
+                (a == '&' && b == '&') || (a == '|' && b == '|') || (a == '+' && b == '+') ||
+                (a == '-' && b == '-')) {
+                out.push_back({std::string() + a + b, line, false});
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back({std::string(1, (char)c), line, false});
+        i++;
+    }
+    return out;
+}
+
+static void np_sym_preprocess(std::vector<NpSymTok>& t, NpSymFamily fam) {
+    bool changed = true;
+    while (changed && !t.empty()) {
+        changed = false;
+        if (t.size() >= 2 && t[0].ident && t[1].s == ":") {
+            std::string lw = np_to_lower_str(t[0].s);
+            if (lw == "public" || lw == "private" || lw == "protected" || lw == "signals" ||
+                lw == "slots" || lw == "q_signals" || lw == "q_slots") {
+                t.erase(t.begin(), t.begin() + 2);
+                changed = true;
+                continue;
+            }
+        }
+        if (!t.empty() && t[0].s == "@") {
+            size_t k = 1;
+            if (k < t.size() && t[k].ident) k++;
+            while (k + 1 < t.size() && t[k].s == "." && t[k + 1].ident) k += 2;
+            if (k < t.size() && t[k].s == "(") {
+                int d = 0;
+                size_t j = k;
+                for (; j < t.size(); j++) {
+                    if (t[j].s == "(") d++;
+                    else if (t[j].s == ")") { d--; if (d == 0) { j++; break; } }
+                }
+                if (d == 0) k = j;
+            }
+            t.erase(t.begin(), t.begin() + k);
+            changed = true;
+            continue;
+        }
+        if (!t.empty() && (t[0].s == "[" || (t[0].s == "#" && t.size() > 1 && t[1].s == "["))) {
+            size_t k = (t[0].s == "#") ? 1 : 0;
+            if (k < t.size() && t[k].s == "[") {
+                int d = 0;
+                size_t j = k;
+                bool closed = false;
+                for (; j < t.size(); j++) {
+                    if (t[j].s == "[") d++;
+                    else if (t[j].s == "]") { d--; if (d == 0) { j++; closed = true; break; } }
+                }
+                if (closed) {
+                    t.erase(t.begin(), t.begin() + j);
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        if (fam == NP_SF_CPP && t[0].ident && t[0].s == "template") {
+            if (t.size() > 1 && t[1].s == "<") {
+                int ang = 0;
+                size_t j = 1;
+                bool closed = false;
+                for (; j < t.size(); j++) {
+                    if (t[j].s == "<") ang++;
+                    else if (t[j].s == ">") { ang--; if (ang == 0) { j++; closed = true; break; } }
+                }
+                if (closed) {
+                    t.erase(t.begin(), t.begin() + j);
+                    changed = true;
+                    continue;
+                }
+            } else {
+                t.erase(t.begin());
+                changed = true;
+                continue;
+            }
+        }
+        if ((fam == NP_SF_JAVA || fam == NP_SF_SWIFT || fam == NP_SF_RUST) &&
+            !t.empty() && t[0].s == "<") {
+            int ang = 0;
+            size_t j = 0;
+            bool closed = false;
+            for (; j < t.size(); j++) {
+                if (t[j].s == "<") ang++;
+                else if (t[j].s == ">") { ang--; if (ang == 0) { j++; closed = true; break; } }
+            }
+            if (closed && j < t.size()) {
+                t.erase(t.begin(), t.begin() + j);
+                changed = true;
+                continue;
+            }
+        }
+    }
+}
+
+static bool np_sym_forbidden_func_name(const std::string& low) {
+    static const std::unordered_set<std::string> bad = {
+        "if","else","for","while","switch","catch","return","do","try","finally","case","default",
+        "sizeof","alignof","decltype","typeid","noexcept","requires","static_assert","assert",
+        "new","delete","throw","using","typedef","namespace","template","class","struct","union",
+        "enum","interface","record","trait","impl","fn","func","function","def","fun",
+        "synchronized","lock","foreach","when","with","super","this","base","typeof","nameof",
+        "sizeof","operator","public","private","protected","internal","static","final","abstract",
+        "virtual","inline","explicit","extern","friend","mutable","volatile","register","thread_local",
+        "constexpr","consteval","constinit","override","sealed","partial","readonly","await","yield",
+        "in","is","as","let","var","const","return","checked","unchecked","fixed","unsafe"
+    };
+    return bad.count(low) > 0;
+}
+
+static bool np_sym_lhs_name(const std::vector<NpSymTok>& t, int eq_idx, std::string& name, int& line) {
+    int pd = 0, bd = 0, colon = -1;
+    for (int i = 0; i < eq_idx && i < (int)t.size(); i++) {
+        const std::string& s = t[i].s;
+        if (s == "(") pd++;
+        else if (s == ")") { if (pd > 0) pd--; }
+        else if (s == "[") bd++;
+        else if (s == "]") { if (bd > 0) bd--; }
+        else if (s == ":" && pd == 0 && bd == 0) colon = i;
+    }
+    int p = (colon >= 0 ? colon - 1 : eq_idx - 1);
+    if (p >= 0 && t[p].s == ">") {
+        int ad = 0;
+        for (; p >= 0; p--) {
+            if (t[p].s == ">") ad++;
+            else if (t[p].s == "<") { ad--; if (ad == 0) { p--; break; } }
+        }
+    }
+    if (p < 0 || p >= (int)t.size() || !t[p].ident) return false;
+    if (p > 0 && (t[p - 1].s == "." || t[p - 1].s == "::")) return false;
+    std::string lw = np_to_lower_str(t[p].s);
+    static const std::unordered_set<std::string> bad = {
+        "const","let","var","static","async","public","private","protected","readonly","export",
+        "default","function","class","return","new","this","super","await","yield","void","typeof",
+        "delete","type","interface","declare","abstract","final","override","get","set"
+    };
+    if (bad.count(lw)) return false;
+    name = t[p].s;
+    line = t[p].line;
+    return true;
+}
+
+static bool np_sym_detect_class(const std::vector<NpSymTok>& orig, NpSymFamily fam, int depth,
+                                NpSymItem& item, int& scope_kind) {
+    scope_kind = 0;
+    std::vector<NpSymTok> t = orig;
+    np_sym_preprocess(t, fam);
+    if (t.empty()) return false;
+    if (fam == NP_SF_CPP || fam == NP_SF_JS || fam == NP_SF_JAVA || fam == NP_SF_PHP) {
+        for (size_t k = 0; k < t.size() && k < 3; k++) {
+            if (t[k].ident && t[k].s == "namespace") {
+                bool ok = true;
+                for (size_t m = 0; m < k; m++) {
+                    std::string lm = np_to_lower_str(t[m].s);
+                    if (!(t[m].ident && (lm == "inline" || lm == "export" || lm == "declare"))) ok = false;
+                }
+                if (ok) {
+                    scope_kind = 2;
+                    return true;
+                }
+            }
+        }
+    }
+    if (fam == NP_SF_CPP && t.size() == 1 && t[0].ident && t[0].s == "extern") {
+        scope_kind = 2;
+        return true;
+    }
+    if (fam == NP_SF_RUST) {
+        if (t[0].ident && t[0].s == "mod") { scope_kind = 2; return true; }
+        if (t[0].ident && t[0].s == "macro_rules") { scope_kind = 4; return true; }
+        for (size_t k = 0; k < t.size() && k < 3; k++) {
+            if (t[k].ident && t[k].s == "impl") {
+                size_t j = k + 1;
+                if (j < t.size() && t[j].s == "<") {
+                    int ad = 0;
+                    for (; j < t.size(); j++) {
+                        if (t[j].s == "<") ad++;
+                        else if (t[j].s == ">") { ad--; if (ad == 0) { j++; break; } }
+                    }
+                }
+                size_t for_pos = t.size();
+                int ad = 0;
+                for (size_t q = j; q < t.size(); q++) {
+                    if (t[q].s == "<") ad++;
+                    else if (t[q].s == ">") { if (ad > 0) ad--; }
+                    else if (ad == 0 && t[q].ident && t[q].s == "for") { for_pos = q; break; }
+                }
+                size_t target_start = (for_pos < t.size()) ? for_pos + 1 : j;
+                for (size_t q = target_start; q < t.size(); q++) {
+                    if (!t[q].ident) continue;
+                    std::string lw = np_to_lower_str(t[q].s);
+                    if (lw == "const" || lw == "unsafe" || lw == "dyn" || lw == "mut" ||
+                        lw == "where" || lw == "for") continue;
+                    item.name = t[q].s;
+                    item.kind = "class";
+                    item.detail = "impl";
+                    item.line = t[k].line;
+                    item.depth = depth;
+                    break;
+                }
+                scope_kind = 3;
+                return true;
+            }
+        }
+    }
+    int pd = 0, bd = 0;
+    for (size_t i = 0; i < t.size(); i++) {
+        const std::string& s = t[i].s;
+        if (s == "(") { pd++; continue; }
+        if (s == ")") { if (pd > 0) pd--; continue; }
+        if (s == "[") { bd++; continue; }
+        if (s == "]") { if (bd > 0) bd--; continue; }
+        if (pd > 0 || bd > 0) continue;
+        if (!t[i].ident) continue;
+        std::string low = np_to_lower_str(t[i].s);
+        bool is_kw = false;
+        if (fam == NP_SF_CPP) is_kw = (low == "class" || low == "struct" || low == "union" || low == "enum");
+        else if (fam == NP_SF_JS) is_kw = (low == "class" || low == "interface" || low == "enum");
+        else if (fam == NP_SF_JAVA) is_kw = (low == "class" || low == "interface" || low == "enum" || low == "record" || low == "struct" || low == "object");
+        else if (fam == NP_SF_SWIFT) is_kw = (low == "class" || low == "struct" || low == "enum" || low == "protocol" || low == "extension" || low == "actor");
+        else if (fam == NP_SF_PHP) is_kw = (low == "class" || low == "interface" || low == "trait" || low == "enum");
+        else if (fam == NP_SF_RUST) is_kw = (low == "struct" || low == "enum" || low == "trait" || low == "union");
+        if (!is_kw) continue;
+        size_t ni = i + 1;
+        if (fam == NP_SF_CPP && low == "enum" && ni < t.size() && t[ni].ident) {
+            std::string lw2 = np_to_lower_str(t[ni].s);
+            if (lw2 == "class" || lw2 == "struct") ni++;
+        }
+        if (fam == NP_SF_JAVA && low == "record" && ni < t.size() && t[ni].ident) {
+            std::string lw2 = np_to_lower_str(t[ni].s);
+            if (lw2 == "class" || lw2 == "struct") ni++;
+        }
+        if (ni >= t.size() || !t[ni].ident) continue;
+        std::string name = t[ni].s;
+        std::string low_name = np_to_lower_str(name);
+        if (low_name == "class" || low_name == "struct" || low_name == "interface" ||
+            low_name == "enum" || low_name == "extends" || low_name == "implements") continue;
+        bool ok = true;
+        if (ni + 1 < t.size()) {
+            const std::string& nx = t[ni + 1].s;
+            std::string lnx = t[ni + 1].ident ? np_to_lower_str(nx) : nx;
+            if (fam == NP_SF_CPP) {
+                if (!(nx == ":" || (t[ni + 1].ident && lnx == "final"))) ok = false;
+            } else if (fam == NP_SF_JS) {
+                if (!(nx == "<" || (t[ni + 1].ident && (lnx == "extends" || lnx == "implements")))) ok = false;
+            } else if (fam == NP_SF_JAVA) {
+                if (!(nx == "<" || nx == "(" || nx == ":" || nx == "[" ||
+                      (t[ni + 1].ident && (lnx == "extends" || lnx == "implements" || lnx == "permits" ||
+                       lnx == "where" || lnx == "by" || lnx == "private" || lnx == "public" ||
+                       lnx == "protected" || lnx == "internal" || lnx == "constructor" ||
+                       lnx == "final" || lnx == "open" || lnx == "data" || lnx == "sealed" ||
+                       lnx == "static" || lnx == "abstract")))) ok = false;
+            } else if (fam == NP_SF_SWIFT) {
+                if (!(nx == "<" || nx == ":" || nx == "." || (t[ni + 1].ident && lnx == "where"))) ok = false;
+            } else if (fam == NP_SF_PHP) {
+                if (!(nx == ":" || (t[ni + 1].ident && (lnx == "extends" || lnx == "implements")))) ok = false;
+            } else if (fam == NP_SF_RUST) {
+                if (!(nx == "<" || nx == ":" || (t[ni + 1].ident && lnx == "where"))) ok = false;
+            }
+        }
+        if (!ok) continue;
+        item.name = name;
+        item.kind = "class";
+        item.detail = low;
+        item.line = t[ni].line;
+        item.depth = depth;
+        scope_kind = 1;
+        return true;
+    }
+    return false;
+}
+
+static bool np_sym_detect_operator(const std::vector<NpSymTok>& orig, NpSymFamily fam, int depth, NpSymItem& item) {
+    if (fam != NP_SF_CPP && fam != NP_SF_JAVA) return false;
+    std::vector<NpSymTok> t = orig;
+    np_sym_preprocess(t, fam);
+    int oi = -1;
+    for (size_t i = 0; i < t.size(); i++) {
+        if (t[i].ident && t[i].s == "operator") { oi = (int)i; break; }
+    }
+    if (oi < 0) return false;
+    int j = oi + 1;
+    std::string sp;
+    if (j + 1 < (int)t.size() && t[j].s == "(" && t[j + 1].s == ")") {
+        sp = "()";
+        j += 2;
+    } else if (j + 1 < (int)t.size() && t[j].s == "[" && t[j + 1].s == "]") {
+        sp = "[]";
+        j += 2;
+    } else {
+        while (j < (int)t.size() && t[j].s != "(") {
+            sp += t[j].s;
+            j++;
+            if (sp.size() > 24) break;
+        }
+    }
+    if (sp.empty()) return false;
+    if (j >= (int)t.size() || t[j].s != "(") return false;
+    int d = 0, close = -1;
+    for (int k = j; k < (int)t.size(); k++) {
+        if (t[k].s == "(") d++;
+        else if (t[k].s == ")") { d--; if (d == 0) { close = k; break; } }
+    }
+    if (close < 0) return false;
+    if (!sp.empty() && (std::isalpha((unsigned char)sp[0]) || sp[0] == '_')) sp = " " + sp;
+    std::string prefix;
+    int p = oi - 1;
+    while (p - 1 >= 0 && t[p].s == "::" && t[p - 1].ident) {
+        prefix = t[p - 1].s + "::" + prefix;
+        p -= 2;
+    }
+    item.name = prefix + "operator" + sp;
+    item.kind = "function";
+    item.detail = "func";
+    item.line = t[oi].line;
+    item.depth = depth;
+    return true;
+}
+
+static bool np_sym_detect_js_function(const std::vector<NpSymTok>& orig, int depth, NpSymItem& item) {
+    std::vector<NpSymTok> t = orig;
+    np_sym_preprocess(t, NP_SF_JS);
+    if (t.empty()) return false;
+    int pd = 0, bd = 0, fi = -1;
+    for (int i = 0; i < (int)t.size(); i++) {
+        const std::string& s = t[i].s;
+        if (s == "(") pd++;
+        else if (s == ")") { if (pd > 0) pd--; }
+        else if (s == "[") bd++;
+        else if (s == "]") { if (bd > 0) bd--; }
+        if (pd == 0 && bd == 0 && t[i].ident && t[i].s == "function") { fi = i; break; }
+    }
+    if (fi < 0) return false;
+    int j = fi + 1;
+    if (j < (int)t.size() && t[j].s == "*") j++;
+    std::string name;
+    int line = 0;
+    if (j < (int)t.size() && t[j].ident) {
+        name = t[j].s;
+        line = t[j].line;
+        int k = j + 1;
+        if (k >= (int)t.size() || (t[k].s != "(" && t[k].s != "<")) return false;
+    } else if (j < (int)t.size() && t[j].s == "(") {
+        int eq = -1;
+        pd = 0; bd = 0;
+        for (int i = 0; i < fi; i++) {
+            const std::string& s = t[i].s;
+            if (s == "(") pd++;
+            else if (s == ")") { if (pd > 0) pd--; }
+            else if (s == "[") bd++;
+            else if (s == "]") { if (bd > 0) bd--; }
+            else if (pd == 0 && bd == 0 && s == "=") eq = i;
+        }
+        if (eq < 0) return false;
+        if (!np_sym_lhs_name(t, eq, name, line)) return false;
+    } else {
+        return false;
+    }
+    if (np_sym_forbidden_func_name(np_to_lower_str(name))) return false;
+    item.name = name;
+    item.kind = "function";
+    item.detail = "func";
+    item.line = line;
+    item.depth = depth;
+    return true;
+}
+
+static bool np_sym_detect_js_arrow(const std::vector<NpSymTok>& orig, int depth, NpSymItem& item, bool block_header) {
+    std::vector<NpSymTok> t = orig;
+    np_sym_preprocess(t, NP_SF_JS);
+    if (t.empty()) return false;
+    int pd = 0, bd = 0, arrow = -1;
+    for (int i = 0; i < (int)t.size(); i++) {
+        const std::string& s = t[i].s;
+        if (s == "(") pd++;
+        else if (s == ")") { if (pd > 0) pd--; }
+        else if (s == "[") bd++;
+        else if (s == "]") { if (bd > 0) bd--; }
+        if (pd == 0 && bd == 0 && s == "=>") arrow = i;
+    }
+    if (arrow < 0) return false;
+    if (block_header && arrow != (int)t.size() - 1) return false;
+    pd = 0; bd = 0;
+    int eq = -1;
+    for (int i = 0; i < arrow; i++) {
+        const std::string& s = t[i].s;
+        if (s == "(") pd++;
+        else if (s == ")") { if (pd > 0) pd--; }
+        else if (s == "[") bd++;
+        else if (s == "]") { if (bd > 0) bd--; }
+        if (pd == 0 && bd == 0 && s == "=") eq = i;
+    }
+    if (eq < 0) return false;
+    std::string name;
+    int line = 0;
+    if (!np_sym_lhs_name(t, eq, name, line)) return false;
+    if (np_sym_forbidden_func_name(np_to_lower_str(name))) return false;
+    item.name = name;
+    item.kind = "function";
+    item.detail = "func";
+    item.line = line;
+    item.depth = depth;
+    return true;
+}
+
+static bool np_sym_detect_rust_fn(const std::vector<NpSymTok>& orig, int depth, NpSymItem& item) {
+    std::vector<NpSymTok> t = orig;
+    np_sym_preprocess(t, NP_SF_RUST);
+    if (t.empty()) return false;
+    int pd = 0, bd = 0;
+    for (int i = 0; i < (int)t.size(); i++) {
+        const std::string& s = t[i].s;
+        if (s == "(") pd++;
+        else if (s == ")") { if (pd > 0) pd--; }
+        else if (s == "[") bd++;
+        else if (s == "]") { if (bd > 0) bd--; }
+        if (pd == 0 && bd == 0 && t[i].ident && t[i].s == "fn") {
+            if (i + 1 >= (int)t.size() || !t[i + 1].ident) return false;
+            bool has_paren = false;
+            for (int j = i + 2; j < (int)t.size(); j++) {
+                if (t[j].s == "(") { has_paren = true; break; }
+            }
+            if (!has_paren) return false;
+            item.name = t[i + 1].s;
+            item.kind = "function";
+            item.detail = "func";
+            item.line = t[i + 1].line;
+            item.depth = depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool np_sym_detect_generic_function(const std::vector<NpSymTok>& orig, NpSymFamily fam, int depth, NpSymItem& item) {
+    std::vector<NpSymTok> t = orig;
+    np_sym_preprocess(t, fam);
+    if (t.empty()) return false;
+    int open_idx = -1;
+    int bd = 0;
+    for (int i = 0; i < (int)t.size(); i++) {
+        const std::string& s = t[i].s;
+        if (s == "[") { bd++; continue; }
+        if (s == "]") { if (bd > 0) bd--; continue; }
+        if (s != "(" || bd != 0) continue;
+        if (i > 0 && t[i - 1].ident) {
+            std::string lp = np_to_lower_str(t[i - 1].s);
+            if (lp == "decltype" || lp == "noexcept" || lp == "alignof" || lp == "alignas" ||
+                lp == "sizeof" || lp == "typeof" || lp == "__attribute__" || lp == "__declspec" ||
+                lp == "nameof" || lp == "checked" || lp == "unchecked" || lp == "requires" ||
+                lp == "assert" || lp == "static_assert") {
+                int d = 0;
+                int j = i;
+                for (; j < (int)t.size(); j++) {
+                    if (t[j].s == "(") d++;
+                    else if (t[j].s == ")") { d--; if (d == 0) break; }
+                }
+                i = j;
+                continue;
+            }
+        }
+        open_idx = i;
+        break;
+    }
+    if (open_idx < 0) return false;
+    for (int i = 0; i < open_idx; i++) {
+        if (t[i].s == "=") return false;
+    }
+    int name_idx = -1;
+    std::string name;
+    int prev = open_idx - 1;
+    if (prev >= 0 && t[prev].ident) {
+        name_idx = prev;
+        name = t[prev].s;
+        if (name_idx - 1 >= 0 && t[name_idx - 1].s == "#") {
+            name = "#" + name;
+            name_idx--;
+        }
+        if (name_idx - 1 >= 0 && t[name_idx - 1].s == "~") {
+            name = "~" + name;
+            name_idx--;
+        }
+        if (fam == NP_SF_CPP) {
+            int j = name_idx - 1;
+            while (j - 1 >= 0 && t[j].s == "::" && t[j - 1].ident) {
+                name = t[j - 1].s + "::" + name;
+                name_idx = j - 1;
+                j = name_idx - 1;
+            }
+        }
+    } else if (prev >= 0 && t[prev].s == ">") {
+        int ad = 0;
+        int j = prev;
+        for (; j >= 0; j--) {
+            if (t[j].s == ">") ad++;
+            else if (t[j].s == "<") { ad--; if (ad == 0) break; }
+        }
+        if (j > 0 && t[j - 1].ident) {
+            name_idx = j - 1;
+            name = t[name_idx].s;
+        }
+    }
+    if (name.empty()) return false;
+    int d = 0, close = -1;
+    for (int i = open_idx; i < (int)t.size(); i++) {
+        if (t[i].s == "(") d++;
+        else if (t[i].s == ")") { d--; if (d == 0) { close = i; break; } }
+    }
+    if (close < 0) return false;
+    std::string base = name;
+    size_t q = base.rfind("::");
+    if (q != std::string::npos) base = base.substr(q + 2);
+    if (!base.empty() && (base[0] == '~' || base[0] == '#')) base.erase(0, 1);
+    if (np_sym_forbidden_func_name(np_to_lower_str(base))) return false;
+    item.name = name;
+    item.kind = "function";
+    item.detail = "func";
+    item.line = t[name_idx >= 0 ? name_idx : prev].line;
+    item.depth = depth;
+    return true;
+}
+
+static void np_sym_scan_tokens(const std::string& src, NpSymFamily fam, std::vector<NpSymItem>& out) {
+    std::vector<NpSymTok> toks = np_sym_lex(src, fam);
+    std::vector<int> scopes;
+    scopes.push_back(0);
+    int class_depth = 0;
+    std::vector<NpSymTok> stmt;
+    for (size_t ti = 0; ti < toks.size(); ti++) {
+        const NpSymTok& tok = toks[ti];
+        if (tok.s == "{") {
+            bool allow = (scopes.back() == 0 || scopes.back() == 1 || scopes.back() == 2);
+            int next_scope = 4;
+            if (allow) {
+                int scope_kind = 0;
+                NpSymItem item;
+                bool class_done = np_sym_detect_class(stmt, fam, class_depth, item, scope_kind);
+                if (class_done) {
+                    if (scope_kind == 1) {
+                        out.push_back(item);
+                        next_scope = 2;
+                    } else if (scope_kind == 2) {
+                        next_scope = 1;
+                    } else if (scope_kind == 3) {
+                        if (!item.name.empty()) out.push_back(item);
+                        next_scope = 2;
+                    } else {
+                        next_scope = 4;
+                    }
+                } else {
+                    bool fn = false;
+                    if (fam == NP_SF_RUST) fn = np_sym_detect_rust_fn(stmt, class_depth, item);
+                    else if (np_sym_detect_operator(stmt, fam, class_depth, item)) fn = true;
+                    else if (fam == NP_SF_JS) {
+                        if (np_sym_detect_js_arrow(stmt, class_depth, item, true)) fn = true;
+                        else if (np_sym_detect_js_function(stmt, class_depth, item)) fn = true;
+                        else fn = np_sym_detect_generic_function(stmt, fam, class_depth, item);
+                    } else {
+                        fn = np_sym_detect_generic_function(stmt, fam, class_depth, item);
+                    }
+                    if (fn) {
+                        out.push_back(item);
+                        next_scope = 3;
+                    }
+                }
+            }
+            scopes.push_back(next_scope);
+            if (next_scope == 2) class_depth++;
+            stmt.clear();
+        } else if (tok.s == "}") {
+            stmt.clear();
+            if (scopes.size() > 1) {
+                int sc = scopes.back();
+                scopes.pop_back();
+                if (sc == 2 && class_depth > 0) class_depth--;
+            }
+        } else if (tok.s == ";") {
+            if (fam == NP_SF_JS && (scopes.back() == 0 || scopes.back() == 1 || scopes.back() == 2)) {
+                NpSymItem item;
+                if (np_sym_detect_js_arrow(stmt, class_depth, item, false)) out.push_back(item);
+            }
+            stmt.clear();
+        } else {
+            stmt.push_back(tok);
+        }
+    }
+}
+
+static void np_sym_scan_python(const std::string& src, std::vector<NpSymItem>& out) {
+    std::vector<std::string> lines = np_sym_split_lines(src);
+    struct PyScope { int indent; bool cls; };
+    std::vector<PyScope> stack;
+    std::string triple;
+    for (size_t li = 0; li < lines.size(); li++) {
+        const std::string& raw = lines[li];
+        std::string code;
+        code.reserve(raw.size());
+        for (size_t i = 0; i < raw.size();) {
+            char c = raw[i];
+            if (!triple.empty()) {
+                if (i + 3 <= raw.size() && raw.compare(i, 3, triple) == 0) {
+                    triple.clear();
+                    i += 3;
+                } else {
+                    i++;
+                }
+                continue;
+            }
+            if (c == '#') break;
+            if (c == '"' || c == '\'') {
+                std::string q3(3, c);
+                if (i + 3 <= raw.size() && raw.compare(i, 3, q3) == 0) {
+                    size_t close = raw.find(q3, i + 3);
+                    if (close == std::string::npos) {
+                        triple = q3;
+                        i = raw.size();
+                    } else {
+                        i = close + 3;
+                    }
+                    continue;
+                }
+                char q = c;
+                i++;
+                while (i < raw.size()) {
+                    if (raw[i] == '\\') { i += 2; continue; }
+                    if (raw[i] == q) { i++; break; }
+                    i++;
+                }
+                continue;
+            }
+            code.push_back(c);
+            i++;
+        }
+        size_t start = 0;
+        int indent = 0;
+        while (start < code.size() && (code[start] == ' ' || code[start] == '\t')) {
+            if (code[start] == '\t') indent += 4; else indent++;
+            start++;
+        }
+        bool has_code = false;
+        for (size_t k = start; k < code.size(); k++) {
+            if (code[k] != ' ' && code[k] != '\t') { has_code = true; break; }
+        }
+        if (!has_code) continue;
+        while (!stack.empty() && indent <= stack.back().indent) stack.pop_back();
+        std::string trimmed = code.substr(start);
+        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) trimmed.pop_back();
+        std::string kind, name, detail;
+        size_t p = 0;
+        if (trimmed.compare(0, 5, "class") == 0 && trimmed.size() > 5 &&
+            (trimmed[5] == ' ' || trimmed[5] == '\t')) {
+            p = 5;
+            while (p < trimmed.size() && (trimmed[p] == ' ' || trimmed[p] == '\t')) p++;
+            size_t ns = p;
+            while (p < trimmed.size() && (np_sym_ident_char((unsigned char)trimmed[p]) || (unsigned char)trimmed[p] >= 0x80)) p++;
+            if (p > ns) {
+                name = trimmed.substr(ns, p - ns);
+                kind = "class";
+                detail = "class";
+            }
+        } else {
+            if (trimmed.compare(0, 5, "async") == 0 && trimmed.size() > 5 &&
+                (trimmed[5] == ' ' || trimmed[5] == '\t')) {
+                p = 5;
+                while (p < trimmed.size() && (trimmed[p] == ' ' || trimmed[p] == '\t')) p++;
+            }
+            if (trimmed.compare(p, 3, "def") == 0 && p + 3 < trimmed.size() &&
+                (trimmed[p + 3] == ' ' || trimmed[p + 3] == '\t')) {
+                p += 3;
+                while (p < trimmed.size() && (trimmed[p] == ' ' || trimmed[p] == '\t')) p++;
+                size_t ns = p;
+                while (p < trimmed.size() && (np_sym_ident_char((unsigned char)trimmed[p]) || (unsigned char)trimmed[p] >= 0x80)) p++;
+                if (p > ns) {
+                    name = trimmed.substr(ns, p - ns);
+                    kind = "function";
+                    detail = "func";
+                }
+            }
+        }
+        if (!kind.empty()) {
+            int depth = (int)stack.size();
+            out.push_back({name, kind, detail, (int)li + 1, depth});
+            stack.push_back({indent, kind == "class"});
+        }
+    }
+}
+
+static void np_sym_scan_go(const std::string& src, std::vector<NpSymItem>& out) {
+    std::vector<NpSymTok> toks = np_sym_lex(src, NP_SF_GO);
+    int brace = 0;
+    for (size_t i = 0; i < toks.size(); i++) {
+        const NpSymTok& tok = toks[i];
+        if (tok.s == "{") { brace++; continue; }
+        if (tok.s == "}") { if (brace > 0) brace--; continue; }
+        if (brace != 0 || !tok.ident) continue;
+        if (tok.s == "type") {
+            size_t j = i + 1;
+            if (j >= toks.size() || !toks[j].ident) continue;
+            std::string name = toks[j].s;
+            int line = toks[j].line;
+            j++;
+            if (j < toks.size() && toks[j].ident && (toks[j].s == "struct" || toks[j].s == "interface")) {
+                out.push_back({name, "class", toks[j].s, line, 0});
+            }
+        } else if (tok.s == "func") {
+            size_t j = i + 1;
+            std::string recv;
+            if (j < toks.size() && toks[j].s == "(") {
+                int d = 0;
+                size_t k = j;
+                std::vector<NpSymTok> inner;
+                bool star = false;
+                int bd = 0;
+                for (; k < toks.size(); k++) {
+                    if (toks[k].s == "(") { d++; if (d == 1) continue; }
+                    else if (toks[k].s == ")") { d--; if (d == 0) break; }
+                    if (d == 1) {
+                        if (toks[k].s == "[") { bd++; continue; }
+                        if (toks[k].s == "]") { if (bd > 0) bd--; continue; }
+                        if (bd == 0) inner.push_back(toks[k]);
+                    }
+                }
+                if (k >= toks.size()) continue;
+                j = k + 1;
+                std::vector<std::string> idents;
+                bool seen_star = false;
+                for (const auto& it : inner) {
+                    if (it.s == "*") { seen_star = true; continue; }
+                    if (it.ident) {
+                        if (!seen_star && it.s == "mut") continue;
+                        idents.push_back(it.s);
+                    }
+                }
+                if (seen_star) {
+                    for (size_t q = 0; q < inner.size(); q++) {
+                        if (inner[q].s == "*") {
+                            for (size_t w = q + 1; w < inner.size(); w++) {
+                                if (inner[w].ident) { recv = inner[w].s; break; }
+                            }
+                            break;
+                        }
+                    }
+                    (void)star;
+                } else if (idents.size() >= 2) {
+                    recv = idents[1];
+                } else if (idents.size() == 1) {
+                    recv = idents[0];
+                }
+            }
+            if (j >= toks.size() || !toks[j].ident) continue;
+            std::string name = toks[j].s;
+            int line = toks[j].line;
+            if (!recv.empty()) name = recv + "." + name;
+            out.push_back({name, "function", "func", line, 0});
+            i = j;
+        }
+    }
+}
+
+static std::string np_sym_ruby_clean(const std::string& line) {
+    std::string out;
+    char q = 0;
+    for (size_t i = 0; i < line.size(); i++) {
+        char c = line[i];
+        if (q) {
+            if (c == '\\') { i++; continue; }
+            if (c == q) q = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { q = c; continue; }
+        if (c == '#') break;
+        out.push_back(c);
+    }
+    return out;
+}
+
+static void np_sym_scan_ruby(const std::string& src, std::vector<NpSymItem>& out) {
+    std::vector<std::string> lines = np_sym_split_lines(src);
+    struct RbBlock { int kind; };
+    std::vector<RbBlock> blocks;
+    for (size_t li = 0; li < lines.size(); li++) {
+        std::string t = np_sym_ruby_clean(lines[li]);
+        size_t a = t.find_first_not_of(" \t");
+        if (a == std::string::npos) continue;
+        size_t b = t.find_last_not_of(" \t");
+        t = t.substr(a, b - a + 1);
+        if (t.empty()) continue;
+        auto is_word = [&](const std::string& w) -> bool {
+            if (t.compare(0, w.size(), w) != 0) return false;
+            return t.size() == w.size() || t[w.size()] == ' ' || t[w.size()] == '\t' || t[w.size()] == ';';
+        };
+        if (is_word("end")) {
+            if (!blocks.empty()) blocks.pop_back();
+            continue;
+        }
+        int depth = 0;
+        for (const auto& bl : blocks) if (bl.kind == 1) depth++;
+        if (is_word("class") || is_word("module")) {
+            bool is_class = is_word("class");
+            size_t p = is_class ? 5 : 6;
+            while (p < t.size() && (t[p] == ' ' || t[p] == '\t')) p++;
+            size_t ns = p;
+            while (p < t.size() && (np_sym_ident_char((unsigned char)t[p]) || t[p] == ':' || (unsigned char)t[p] >= 0x80)) p++;
+            if (p > ns) {
+                std::string name = t.substr(ns, p - ns);
+                out.push_back({name, "class", is_class ? "class" : "module", (int)li + 1, depth});
+                blocks.push_back({1});
+            } else {
+                blocks.push_back({0});
+            }
+            continue;
+        }
+        if (is_word("def")) {
+            size_t p = 3;
+            while (p < t.size() && (t[p] == ' ' || t[p] == '\t')) p++;
+            size_t ns = p;
+            while (p < t.size() && t[p] != ' ' && t[p] != '\t' && t[p] != '(' && t[p] != ';') p++;
+            if (p > ns) {
+                std::string name = t.substr(ns, p - ns);
+                out.push_back({name, "function", "func", (int)li + 1, depth});
+                blocks.push_back({1});
+            } else {
+                blocks.push_back({0});
+            }
+            continue;
+        }
+        bool opener = is_word("if") || is_word("unless") || is_word("while") || is_word("until") ||
+                      is_word("for") || is_word("case") || is_word("begin");
+        if (!opener && t.size() >= 3 && t.compare(t.size() - 2, 2, "do") == 0 &&
+            (t[t.size() - 3] == ' ' || t[t.size() - 3] == '\t')) opener = true;
+        if (opener) blocks.push_back({0});
+    }
+}
+
+static void np_sym_scan_lua(const std::string& src, std::vector<NpSymItem>& out) {
+    std::vector<std::string> lines = np_sym_split_lines(src);
+    for (size_t li = 0; li < lines.size(); li++) {
+        std::string line = lines[li];
+        size_t cm = line.find("--");
+        if (cm != std::string::npos) line = line.substr(0, cm);
+        size_t a = line.find_first_not_of(" \t");
+        if (a == std::string::npos) continue;
+        std::string t = line.substr(a);
+        if (t.compare(0, 9, "local function ") == 0) t = t.substr(15);
+        else if (t.compare(0, 9, "function ") == 0) t = t.substr(9);
+        else continue;
+        size_t p = 0;
+        while (p < t.size() && (t[p] == ' ' || t[p] == '\t')) p++;
+        size_t ns = p;
+        while (p < t.size() && t[p] != '(' && t[p] != ' ' && t[p] != '\t') p++;
+        if (p > ns) {
+            out.push_back({t.substr(ns, p - ns), "function", "func", (int)li + 1, 0});
+        }
+    }
+}
+
+static void np_sym_scan_shell(const std::string& src, std::vector<NpSymItem>& out, bool powershell) {
+    std::vector<std::string> lines = np_sym_split_lines(src);
+    for (size_t li = 0; li < lines.size(); li++) {
+        std::string line = lines[li];
+        size_t a = line.find_first_not_of(" \t");
+        if (a == std::string::npos || line[a] == '#') continue;
+        std::string t = line.substr(a);
+        std::string name;
+        if (powershell) {
+            std::string low = np_to_lower_str(t);
+            size_t kwlen = 0;
+            if (low.compare(0, 9, "function ") == 0) kwlen = 9;
+            else if (low.compare(0, 7, "filter ") == 0) kwlen = 7;
+            if (kwlen == 0) continue;
+            size_t p = kwlen;
+            while (p < t.size() && (t[p] == ' ' || t[p] == '\t')) p++;
+            size_t ns = p;
+            while (p < t.size() && (np_sym_ident_char((unsigned char)t[p]) || t[p] == '-' || t[p] == ':')) p++;
+            if (p > ns) name = t.substr(ns, p - ns);
+        } else {
+            std::string s = t;
+            if (s.compare(0, 9, "function ") == 0) {
+                size_t p = 9;
+                while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) p++;
+                size_t ns = p;
+                while (p < s.size() && (np_sym_ident_char((unsigned char)s[p]) || s[p] == '-')) p++;
+                if (p > ns) name = s.substr(ns, p - ns);
+            } else {
+                size_t p = 0;
+                if (p < s.size() && np_sym_ident_start((unsigned char)s[p])) {
+                    size_t ns = p;
+                    while (p < s.size() && (np_sym_ident_char((unsigned char)s[p]) || s[p] == '-')) p++;
+                    size_t q = p;
+                    while (q < s.size() && (s[q] == ' ' || s[q] == '\t')) q++;
+                    if (q + 1 < s.size() && s[q] == '(' && s[q + 1] == ')') {
+                        name = s.substr(ns, p - ns);
+                    }
+                }
+            }
+        }
+        if (!name.empty()) out.push_back({name, "function", "func", (int)li + 1, 0});
+    }
+}
+
+EXPORT char* np_scan_symbols(const char* text, const char* filename, const char* forced_lang, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!text) return nullptr;
+    std::string src(text);
+    if (src.size() >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB && (unsigned char)src[2] == 0xBF) {
+        src.erase(0, 3);
+    }
+    std::string fn = filename ? filename : "";
+    std::string fl = forced_lang ? forced_lang : "";
+    std::string lfl = np_to_lower_str(fl);
+    if (lfl == "auto" || lfl == "auto (by file extension)" || lfl == "text_only") fl.clear();
+    NpLangId lang = np_detect_lang(fn, fl);
+    NpSymFamily fam = np_sym_family(lang);
+    std::vector<NpSymItem> syms;
+    if (lang == NP_LANG_PYTHON) np_sym_scan_python(src, syms);
+    else if (lang == NP_LANG_GO) np_sym_scan_go(src, syms);
+    else if (lang == NP_LANG_RUBY) np_sym_scan_ruby(src, syms);
+    else if (lang == NP_LANG_LUA) np_sym_scan_lua(src, syms);
+    else if (lang == NP_LANG_SHELL) np_sym_scan_shell(src, syms, false);
+    else if (lang == NP_LANG_BATCH) np_sym_scan_shell(src, syms, true);
+    else if (fam != NP_SF_NONE) np_sym_scan_tokens(src, fam, syms);
+    std::string json = "[";
+    for (size_t i = 0; i < syms.size(); i++) {
+        if (i) json += ",";
+        json += "{\"name\":\"" + np_json_escape(syms[i].name) + "\",";
+        json += "\"kind\":\"" + np_json_escape(syms[i].kind) + "\",";
+        json += "\"detail\":\"" + np_json_escape(syms[i].detail) + "\",";
+        json += "\"line\":" + std::to_string(syms[i].line) + ",";
+        json += "\"depth\":" + std::to_string(syms[i].depth) + "}";
+    }
+    json += "]";
+    if (out_count) *out_count = (int)syms.size();
+    return dup_string(json, nullptr);
 }
 
 #ifdef _WIN32
@@ -2340,7 +3562,7 @@ EXPORT char* np_find_in_files(const char* root_dir, const char* pattern,
     for (const auto& f : files) {
         if (total >= max_r) { truncated = 1; break; }
         std::string content;
-        if (!np_read_text_file_utf8(f, content, 5 * 1024 * 1024)) continue;
+        if (!np_read_text_file_utf8(f, content, 64ULL * 1024ULL * 1024ULL)) continue;
         scanned++;
         local.clear();
         if (use_regex) {
@@ -2611,25 +3833,378 @@ EXPORT char* np_toggle_comment(const char* text, int* out_len) {
     return dup_string(res, out_len);
 }
 
-EXPORT int* np_find_word(const char* text, const char* word, int* out_count) {
-    *out_count = 0;
-    if (!text || !word || !*word) return nullptr;
-    std::string src(text);
-    std::string pattern = "\\b" + regex_escape(word) + "\\b";
+EXPORT char* np_toggle_block_comment(const char* text, int* out_len) {
+    *out_len = 0;
+    if (!text) return nullptr;
+    std::string s(text);
+    auto is_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    size_t L = 0;
+    while (L < s.size() && is_ws((unsigned char)s[L])) L++;
+    size_t R = s.size();
+    while (R > L && is_ws((unsigned char)s[R - 1])) R--;
+    if (L >= R) {
+        std::string out = s.substr(0, L) + "/* */" + s.substr(R);
+        return dup_string(out, out_len);
+    }
+    std::string lead = s.substr(0, L);
+    std::string trail = s.substr(R);
+    std::string core = s.substr(L, R - L);
+    bool wrapped = core.size() >= 4 &&
+                   core.compare(0, 2, "/*") == 0 &&
+                   core.compare(core.size() - 2, 2, "*/") == 0;
+    std::string out_core;
+    if (wrapped) {
+        std::string inner = core.substr(2, core.size() - 4);
+        if (!inner.empty() && inner.front() == ' ') inner.erase(0, 1);
+        if (!inner.empty() && inner.back() == ' ') inner.pop_back();
+        out_core = inner;
+    } else {
+        out_core = "/* " + core + " */";
+    }
+    std::string out = lead + out_core + trail;
+    return dup_string(out, out_len);
+}
+
+static uint32_t np_decode_utf8_cp(const std::string& s, size_t pos, size_t& len) {
+    len = 0;
+    if (pos >= s.size()) return 0;
+    unsigned char c = (unsigned char)s[pos];
+    if (c < 0x80) { len = 1; return c; }
+    int n = 0;
+    uint32_t cp = 0;
+    if ((c & 0xE0) == 0xC0) { n = 2; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { n = 3; cp = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { n = 4; cp = c & 0x07; }
+    else { len = 1; return c; }
+    if (pos + (size_t)n > s.size()) { len = 1; return c; }
+    for (int i = 1; i < n; i++) {
+        unsigned char cc = (unsigned char)s[pos + (size_t)i];
+        if ((cc & 0xC0) != 0x80) { len = 1; return c; }
+        cp = (cp << 6) | (cc & 0x3F);
+    }
+    len = (size_t)n;
+    return cp;
+}
+
+static uint32_t np_prev_utf8_cp(const std::string& s, size_t pos, size_t& len) {
+    len = 0;
+    if (pos == 0 || pos > s.size()) return 0;
+    size_t start = pos - 1;
+    while (start > 0 && ((unsigned char)s[start] & 0xC0) == 0x80 && pos - start < 4) start--;
+    size_t l = 0;
+    uint32_t cp = np_decode_utf8_cp(s, start, l);
+    if (l > 0 && start + l == pos) {
+        len = l;
+        return cp;
+    }
+    len = 1;
+    return (unsigned char)s[pos - 1];
+}
+
+static bool np_is_word_cp(uint32_t cp) {
+    if (cp < 0x80) {
+        return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') ||
+               (cp >= 'a' && cp <= 'z') || cp == '_';
+    }
+    return (cp >= 0x00C0 && cp <= 0x02AF && cp != 0x00D7 && cp != 0x00F7) ||
+           (cp >= 0x0370 && cp <= 0x052F) || (cp >= 0x0590 && cp <= 0x06FF) ||
+           (cp >= 0x0900 && cp <= 0x0DFF) || (cp >= 0x0E00 && cp <= 0x0E7F) ||
+           (cp >= 0x1E00 && cp <= 0x1FFF) ||
+           (cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF3A) ||
+           (cp >= 0xFF41 && cp <= 0xFF5A);
+}
+
+static int* np_find_word_impl(const std::string& src, const std::string& pattern, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (src.empty() || pattern.empty()) return nullptr;
     std::vector<int> idx = build_char_index(src);
+    size_t first_len = 0;
+    uint32_t first_cp = np_decode_utf8_cp(pattern, 0, first_len);
+    size_t last_len = 0;
+    uint32_t last_cp = np_prev_utf8_cp(pattern, pattern.size(), last_len);
+    bool left_word = np_is_word_cp(first_cp);
+    bool right_word = np_is_word_cp(last_cp);
     std::vector<int> out;
-    try {
-        std::regex re(pattern);
-        for (auto it = std::sregex_iterator(src.begin(), src.end(), re); it != std::sregex_iterator(); ++it) {
-            if (it->length() == 0) continue;
-            size_t s = (size_t)it->position();
-            size_t e = s + it->length();
+    size_t pos = 0;
+    while (pos <= src.size()) {
+        size_t s = src.find(pattern, pos);
+        if (s == std::string::npos) break;
+        size_t e = s + pattern.size();
+        bool ok = true;
+        if (ok && left_word && s > 0) {
+            size_t plen = 0;
+            uint32_t prev_cp = np_prev_utf8_cp(src, s, plen);
+            if (np_is_word_cp(prev_cp)) ok = false;
+        }
+        if (ok && right_word && e < src.size()) {
+            size_t nlen = 0;
+            uint32_t next_cp = np_decode_utf8_cp(src, e, nlen);
+            if (np_is_word_cp(next_cp)) ok = false;
+        }
+        if (ok) {
             out.push_back(idx[s]);
             out.push_back(idx[e]);
         }
-    } catch (...) { return nullptr; }
-    if (out.empty()) {
-        int* r = (int*)malloc(sizeof(int)); if (r) *r = 0; return r;
+        pos = e;
+    }
+    if (out.empty()) return nullptr;
+    *out_count = (int)out.size();
+    int* r = (int*)malloc(out.size() * sizeof(int));
+    if (!r) { *out_count = 0; return nullptr; }
+    memcpy(r, out.data(), out.size() * sizeof(int));
+    return r;
+}
+
+EXPORT int* np_find_word(const char* text, const char* word, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!text || !word || !*word) return nullptr;
+    return np_find_word_impl(std::string(text), std::string(word), out_count);
+}
+
+static bool np_py_space_cp(uint32_t cp) {
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f') return true;
+    if (cp == 0x85 || cp == 0xA0 || cp == 0x1680) return true;
+    if (cp >= 0x2000 && cp <= 0x200A) return true;
+    if (cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) return true;
+    return false;
+}
+
+static int np_utf8_cp_count(const std::string& s) {
+    size_t p = 0;
+    int cnt = 0;
+    while (p < s.size()) {
+        size_t l = 0;
+        np_decode_utf8_cp(s, p, l);
+        if (l == 0) break;
+        p += l;
+        cnt++;
+    }
+    return cnt;
+}
+
+EXPORT int* np_word_highlight(const char* text, const char* word, int max_chars, int max_word_len, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!text || !word || !*word) return nullptr;
+    std::string src(text), tok(word);
+    if (tok.find('\n') != std::string::npos || tok.find('\r') != std::string::npos) return nullptr;
+    bool all_ws = true;
+    size_t p = 0;
+    while (p < tok.size()) {
+        size_t l = 0;
+        uint32_t cp = np_decode_utf8_cp(tok, p, l);
+        if (l == 0) break;
+        if (!np_py_space_cp(cp)) { all_ws = false; break; }
+        p += l;
+    }
+    if (all_ws) return nullptr;
+    if (max_word_len > 0 && np_utf8_cp_count(tok) > max_word_len) return nullptr;
+    if (max_chars > 0 && np_utf8_cp_count(src) > max_chars) return nullptr;
+    return np_find_word_impl(src, tok, out_count);
+}
+
+EXPORT int* np_scan_whitespace(const char* text, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!text) return nullptr;
+    std::string s(text);
+    std::vector<int> idx = build_char_index(s);
+    std::vector<int> out;
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        int kind = c == ' ' ? 0 : (c == '\t' ? 1 : (c == '\n' ? 2 : -1));
+        if (kind < 0) continue;
+        out.push_back(kind);
+        out.push_back(idx[i]);
+        out.push_back(idx[i + 1]);
+    }
+    if (out.empty()) return nullptr;
+    *out_count = (int)out.size();
+    int* r = (int*)malloc(out.size() * sizeof(int));
+    if (!r) { *out_count = 0; return nullptr; }
+    memcpy(r, out.data(), out.size() * sizeof(int));
+    return r;
+}
+
+struct NpFoldRange { int cs, ce, tid, fold; };
+
+EXPORT int* np_compute_folds(
+    const char* use_text,
+    const char* lang_name,
+    const int* ranges, int range_count,
+    const int* old_folds_flat, int old_fold_count,
+    int delta, int old_k, int start_line, int end_line, int total_lines,
+    int full, int reached_end,
+    int* out_count, int* out_unresolved)
+{
+    if (out_count) *out_count = 0;
+    if (out_unresolved) *out_unresolved = 0;
+    std::string s = use_text ? use_text : "";
+    std::vector<uint32_t> cps;
+    cps.reserve(s.size());
+    size_t p = 0;
+    while (p < s.size()) {
+        size_t l = 0;
+        uint32_t cp = np_decode_utf8_cp(s, p, l);
+        if (l == 0) break;
+        cps.push_back(cp);
+        p += l;
+    }
+    std::string lang = lang_name ? lang_name : "";
+    std::map<int, int> old_folds;
+    for (int i = 0; i < old_fold_count; i++) {
+        old_folds[old_folds_flat[i * 2]] = old_folds_flat[i * 2 + 1];
+    }
+    std::map<int, int> win_folds;
+    std::vector<int> fold_stack;
+    std::map<int, int> seeded_ends;
+    bool is_full = full != 0;
+    bool reached = reached_end != 0;
+
+    if (!is_full && lang != "Python") {
+        for (const auto& kv : old_folds) {
+            if (kv.first < start_line && kv.second >= start_line) {
+                fold_stack.push_back(kv.first);
+                seeded_ends[kv.first] = kv.second;
+            }
+        }
+    }
+    std::vector<NpFoldRange> rs;
+    rs.reserve(range_count > 0 ? (size_t)range_count : 0);
+    for (int i = 0; i < range_count; i++) {
+        NpFoldRange r{ranges[i * 4], ranges[i * 4 + 1], ranges[i * 4 + 2], ranges[i * 4 + 3]};
+        if (r.fold != 0) rs.push_back(r);
+    }
+    std::stable_sort(rs.begin(), rs.end(), [](const NpFoldRange& a, const NpFoldRange& b) {
+        return a.cs < b.cs;
+    });
+    std::vector<int> nl_prefix(cps.size() + 1, 0);
+    for (size_t i = 0; i < cps.size(); i++) {
+        nl_prefix[i + 1] = nl_prefix[i] + (cps[i] == '\n' ? 1 : 0);
+    }
+    for (const auto& r : rs) {
+        int cs = r.cs < 0 ? 0 : (r.cs > (int)cps.size() ? (int)cps.size() : r.cs);
+        int line_no = start_line + nl_prefix[cs];
+        if (line_no > end_line) continue;
+        if (r.fold == 1) {
+            fold_stack.push_back(line_no);
+        } else if (r.fold == -1) {
+            if (!fold_stack.empty()) {
+                int sline = fold_stack.back();
+                fold_stack.pop_back();
+                if (sline < line_no) win_folds[sline] = line_no;
+            }
+        } else if (r.fold == 2) {
+            if (!fold_stack.empty()) {
+                int sline = fold_stack.back();
+                fold_stack.pop_back();
+                if (sline < line_no) win_folds[sline] = line_no;
+                fold_stack.push_back(line_no);
+            }
+        }
+    }
+    std::vector<int> py_open;
+    if (lang == "Python") {
+        std::vector<std::pair<int, int>> indent_stack;
+        int max_lines = end_line - start_line + 1;
+        int line_idx = 0;
+        size_t start = 0;
+        while (line_idx < max_lines) {
+            size_t e = start;
+            while (e < cps.size() && cps[e] != '\n') e++;
+            size_t st = start;
+            while (st < e && (cps[st] == ' ' || cps[st] == '\t')) st++;
+            if (st < e) {
+                int indent = (int)(st - start);
+                int cur_line = start_line + line_idx;
+                while (!indent_stack.empty() && indent <= indent_stack.back().second) {
+                    int sline = indent_stack.back().first;
+                    indent_stack.pop_back();
+                    int end_f = cur_line - 1;
+                    if (sline < end_f) win_folds[sline] = end_f;
+                }
+                size_t hash = e;
+                for (size_t k = st; k < e; k++) {
+                    if (cps[k] == '#') { hash = k; break; }
+                }
+                size_t rend = hash;
+                while (rend > st && np_py_space_cp(cps[rend - 1])) rend--;
+                if (rend > st && cps[rend - 1] == ':') {
+                    indent_stack.push_back({cur_line, indent});
+                }
+            }
+            if (e >= cps.size()) break;
+            start = e + 1;
+            line_idx++;
+        }
+        for (const auto& pr : indent_stack) py_open.push_back(pr.first);
+    }
+    bool unresolved = false;
+    for (int sline : fold_stack) {
+        if (sline < start_line) {
+            auto it = seeded_ends.find(sline);
+            if (it != seeded_ends.end()) {
+                int old_end = it->second;
+                int mapped_end = old_end >= start_line ? old_end + delta : old_end;
+                if (mapped_end > end_line) {
+                    if (sline < mapped_end) win_folds[sline] = mapped_end;
+                } else if (!reached) {
+                    unresolved = true;
+                }
+            }
+        } else {
+            int old_s = sline - delta;
+            auto it = (!is_full && old_s >= 1) ? old_folds.find(old_s) : old_folds.end();
+            int old_end = (it != old_folds.end()) ? it->second : -1;
+            if (it != old_folds.end() && old_end > old_k) {
+                int mapped_end = old_end + delta;
+                if (sline < mapped_end) win_folds[sline] = mapped_end;
+            } else if (reached) {
+            } else {
+                unresolved = true;
+            }
+        }
+    }
+    for (int sline : py_open) {
+        if (sline < start_line) continue;
+        int old_s = sline - delta;
+        auto it = (!is_full && old_s >= 1) ? old_folds.find(old_s) : old_folds.end();
+        if (it != old_folds.end() && it->second > old_k) {
+            int mapped_end = it->second + delta;
+            if (sline < mapped_end) {
+                if (win_folds.find(sline) == win_folds.end()) win_folds[sline] = mapped_end;
+            }
+        }
+    }
+    std::map<int, int> final_folds;
+    if (!is_full) {
+        for (const auto& kv : old_folds) {
+            int os_line = kv.first;
+            int oe_line = kv.second;
+            if (os_line < start_line) {
+                if (oe_line < start_line) {
+                    final_folds[os_line] = oe_line;
+                } else if (seeded_ends.find(os_line) == seeded_ends.end() && win_folds.find(os_line) == win_folds.end()) {
+                    int mapped_end = oe_line >= start_line ? oe_line + delta : oe_line;
+                    if (os_line < mapped_end) final_folds[os_line] = mapped_end;
+                }
+            } else if (os_line > old_k) {
+                int ns = os_line + delta;
+                int ne = oe_line + delta;
+                if (ns < ne) final_folds[ns] = ne;
+            }
+        }
+        for (const auto& kv : win_folds) final_folds[kv.first] = kv.second;
+    } else {
+        final_folds = win_folds;
+    }
+    if (out_unresolved) *out_unresolved = unresolved ? 1 : 0;
+    if (final_folds.empty()) return nullptr;
+    std::vector<int> out;
+    out.reserve(final_folds.size() * 2);
+    for (const auto& kv : final_folds) {
+        out.push_back(kv.first);
+        out.push_back(kv.second);
     }
     *out_count = (int)out.size();
     int* r = (int*)malloc(out.size() * sizeof(int));
@@ -2788,6 +4363,144 @@ static void np_hirschberg(const std::vector<size_t>& a, int as, int ae,
     np_hirschberg(a, as, mid, b, bs, bs + best_j, script);
     np_hirschberg(a, mid, ae, b, bs + best_j, be, script);
 }
+static bool np_myers_diff_hashes(const std::vector<size_t>& a, const std::vector<size_t>& b,
+                                 int n, int m, int max_d,
+                                 std::vector<std::pair<char, int>>& script) {
+    if (n == 0 && m == 0) return true;
+    int limit = max_d;
+    if (limit > n + m) limit = n + m;
+    int offset = limit + 1;
+    int vsize = 2 * limit + 3;
+    std::vector<int> v(vsize, 0);
+    std::vector<std::vector<int>> trace;
+    trace.reserve((size_t)limit + 1);
+    int found_d = -1;
+    for (int d = 0; d <= limit; d++) {
+        trace.push_back(v);
+        for (int k = -d; k <= d; k += 2) {
+            int idx = k + offset;
+            int x;
+            if (k == -d || (k != d && v[idx - 1] < v[idx + 1])) x = v[idx + 1];
+            else x = v[idx - 1] + 1;
+            int y = x - k;
+            while (x < n && y < m && a[(size_t)x] == b[(size_t)y]) { x++; y++; }
+            v[idx] = x;
+            if (x >= n && y >= m) { found_d = d; break; }
+        }
+        if (found_d >= 0) break;
+    }
+    if (found_d < 0) return false;
+    std::vector<char> ops;
+    ops.reserve((size_t)(n + m));
+    int x = n, y = m;
+    for (int d = found_d; d > 0; d--) {
+        const std::vector<int>& pv = trace[(size_t)d];
+        int k = x - y;
+        int idx = k + offset;
+        int prev_k;
+        if (k == -d || (k != d && pv[idx - 1] < pv[idx + 1])) prev_k = k + 1;
+        else prev_k = k - 1;
+        int prev_x = pv[prev_k + offset];
+        int prev_y = prev_x - prev_k;
+        while (x > prev_x && y > prev_y) { x--; y--; ops.push_back('k'); }
+        if (x == prev_x) { y--; ops.push_back('i'); }
+        else { x--; ops.push_back('d'); }
+    }
+    while (x > 0 && y > 0) { x--; y--; ops.push_back('k'); }
+    while (x > 0) { x--; ops.push_back('d'); }
+    while (y > 0) { y--; ops.push_back('i'); }
+    std::reverse(ops.begin(), ops.end());
+    int ai = 0, bi = 0;
+    for (char op : ops) {
+        if (op == 'k') { script.push_back({' ', ai}); ai++; bi++; }
+        else if (op == 'd') { script.push_back({'-', ai}); ai++; }
+        else { script.push_back({'+', bi}); bi++; }
+    }
+    return true;
+}
+static void np_patience_diff(const std::vector<size_t>& a, int as, int ae,
+                             const std::vector<size_t>& b, int bs, int be,
+                             std::vector<std::pair<char, int>>& script, int depth) {
+    int n = ae - as, m = be - bs;
+    if (n <= 0) {
+        for (int j = bs; j < be; j++) script.push_back({'+', j});
+        return;
+    }
+    if (m <= 0) {
+        for (int i = as; i < ae; i++) script.push_back({'-', i});
+        return;
+    }
+    if ((int64_t)n * (int64_t)m <= 1000000LL) {
+        np_hirschberg(a, as, ae, b, bs, be, script);
+        return;
+    }
+    std::vector<std::pair<int, int>> anchors;
+    if (depth > 0) {
+        std::unordered_map<size_t, int> ca, cb, pa, pb;
+        ca.reserve((size_t)n * 2 + 1);
+        cb.reserve((size_t)m * 2 + 1);
+        for (int i = as; i < ae; i++) { ca[a[(size_t)i]]++; pa[a[(size_t)i]] = i; }
+        for (int j = bs; j < be; j++) { cb[b[(size_t)j]]++; pb[b[(size_t)j]] = j; }
+        std::vector<std::pair<int, int>> cand;
+        for (int i = as; i < ae; i++) {
+            size_t h = a[(size_t)i];
+            if (ca[h] == 1 && cb[h] == 1 && pa[h] == i) cand.push_back({i, pb[h]});
+        }
+        if (!cand.empty()) {
+            int k = (int)cand.size();
+            std::vector<int> tail_val, tails_idx, prev((size_t)k, -1);
+            tail_val.reserve((size_t)k);
+            tails_idx.reserve((size_t)k);
+            for (int i = 0; i < k; i++) {
+                int v = cand[(size_t)i].second;
+                auto it = std::lower_bound(tail_val.begin(), tail_val.end(), v);
+                int pos = (int)(it - tail_val.begin());
+                if (it == tail_val.end()) {
+                    tail_val.push_back(v);
+                    tails_idx.push_back(i);
+                } else {
+                    *it = v;
+                    tails_idx[(size_t)pos] = i;
+                }
+                prev[(size_t)i] = pos > 0 ? tails_idx[(size_t)(pos - 1)] : -1;
+            }
+            int cur = tails_idx.empty() ? -1 : tails_idx.back();
+            while (cur >= 0) {
+                anchors.push_back(cand[(size_t)cur]);
+                cur = prev[(size_t)cur];
+            }
+            std::reverse(anchors.begin(), anchors.end());
+        }
+    }
+    if (!anchors.empty()) {
+        int prev_a = as, prev_b = bs;
+        for (const auto& an : anchors) {
+            np_patience_diff(a, prev_a, an.first, b, prev_b, an.second, script, depth - 1);
+            script.push_back({' ', an.first});
+            prev_a = an.first + 1;
+            prev_b = an.second + 1;
+        }
+        np_patience_diff(a, prev_a, ae, b, prev_b, be, script, depth - 1);
+        return;
+    }
+    std::vector<size_t> sa((size_t)n), sb((size_t)m);
+    for (int i = 0; i < n; i++) sa[(size_t)i] = a[(size_t)(as + i)];
+    for (int j = 0; j < m; j++) sb[(size_t)j] = b[(size_t)(bs + j)];
+    std::vector<std::pair<char, int>> mid;
+    bool ok = false;
+    try {
+        ok = np_myers_diff_hashes(sa, sb, n, m, 2000, mid);
+    } catch (...) {
+        ok = false;
+    }
+    if (ok) {
+        for (auto& pr : mid) pr.second += (pr.first == '+' ? bs : as);
+        script.insert(script.end(), mid.begin(), mid.end());
+    } else {
+        for (int i = as; i < ae; i++) script.push_back({'-', i});
+        for (int j = bs; j < be; j++) script.push_back({'+', j});
+    }
+}
 
 EXPORT char* np_diff_text(const char* text1, const char* text2, int* out_len) {
     *out_len = 0;
@@ -2795,24 +4508,37 @@ EXPORT char* np_diff_text(const char* text1, const char* text2, int* out_len) {
     std::vector<std::string> A = split_string_lines(text1);
     std::vector<std::string> B = split_string_lines(text2);
     int N = (int)A.size(), M = (int)B.size();
-    if ((int64_t)N * M > 20000000) return nullptr;
     if (N == 0 && M == 0) return dup_string("", out_len);
+    int p = 0;
+    while (p < N && p < M && A[(size_t)p] == B[(size_t)p]) p++;
+    int s = 0;
+    while (s < N - p && s < M - p && A[(size_t)(N - 1 - s)] == B[(size_t)(M - 1 - s)]) s++;
+    int na = N - p - s, nb = M - p - s;
+    if (na < 0) na = 0;
+    if (nb < 0) nb = 0;
 
-    std::vector<size_t> ha(N), hb(M);
+    std::vector<size_t> ha((size_t)N), hb((size_t)M);
     std::hash<std::string> hasher;
-    for (int i = 0; i < N; i++) ha[i] = hasher(A[i]);
-    for (int j = 0; j < M; j++) hb[j] = hasher(B[j]);
+    for (int i = 0; i < N; i++) ha[(size_t)i] = hasher(A[(size_t)i]);
+    for (int j = 0; j < M; j++) hb[(size_t)j] = hasher(B[(size_t)j]);
 
     std::vector<std::pair<char, int>> script;
-    np_hirschberg(ha, 0, N, hb, 0, M, script);
+    script.reserve((size_t)(N + M));
+    for (int i = 0; i < p; i++) script.push_back({' ', i});
+    if (na > 0 || nb > 0) {
+        std::vector<std::pair<char, int>> mid;
+        np_patience_diff(ha, p, p + na, hb, p, p + nb, mid, 40);
+        script.insert(script.end(), mid.begin(), mid.end());
+    }
+    for (int i = 0; i < s; i++) script.push_back({' ', N - s + i});
 
     std::string out;
-    out.reserve(strlen(text1) + strlen(text2) + 1024);
+    out.reserve(strlen(text1) + strlen(text2) + (size_t)(N + M) * 2 + 1024);
     for (auto& pr : script) {
         out += pr.first;
         out += ' ';
-        if (pr.first == '+') out += B[pr.second];
-        else out += A[pr.second];
+        if (pr.first == '+') out += B[(size_t)pr.second];
+        else out += A[(size_t)pr.second];
         out += '\n';
     }
     return dup_string(out, out_len);
@@ -3857,4 +5583,738 @@ EXPORT int* np_find_matching_bracket(const char* text, int cursor_pos, int* out_
     res[1] = np_byte_to_char(src, close_b);
     if (out_count) *out_count = 2;
     return res;
+}
+struct NpMcCur {
+    int a;
+    int b;
+};
+
+struct NpMcEdit {
+    int cursor_idx;
+    int s;
+    int e;
+    std::string text;
+    int new_a_rel;
+    int new_b_rel;
+};
+
+struct NpMcOpInfo {
+    int sl, sc, el, ec;
+    std::string text;
+};
+
+static std::string np_mc_json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    static const char* hex = "0123456789abcdef";
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c < 0x20) {
+            out += "\\u00";
+            out += hex[(c >> 4) & 0xF];
+            out += hex[c & 0xF];
+        } else {
+            out += (char)c;
+        }
+    }
+    return out;
+}
+
+static std::vector<int> np_mc_build_lines(const std::string& s) {
+    std::vector<int> starts;
+    starts.push_back(0);
+    for (int i = 0; i < (int)s.size(); i++) {
+        if (s[i] == '\n') starts.push_back(i + 1);
+    }
+    return starts;
+}
+
+static void np_mc_line_bounds(const std::string& text, const std::vector<int>& starts,
+                              int li, int& ls, int& le) {
+    ls = starts[li];
+    le = (li + 1 < (int)starts.size()) ? starts[li + 1] - 1 : (int)text.size();
+}
+
+static int np_mc_prev_cp(const std::string& s, int pos) {
+    if (pos <= 0) return 0;
+    if (pos > (int)s.size()) pos = (int)s.size();
+    int p = pos - 1;
+    while (p > 0 && (((unsigned char)s[p]) & 0xC0) == 0x80) p--;
+    return p;
+}
+
+static int np_mc_next_cp(const std::string& s, int pos) {
+    if (pos < 0) pos = 0;
+    if (pos >= (int)s.size()) return (int)s.size();
+    size_t n = utf8_len((unsigned char)s[pos]);
+    int np = pos + (int)n;
+    if (np > (int)s.size()) np = (int)s.size();
+    return np;
+}
+
+static int np_mc_decode_cp(const std::string& s, int pos) {
+    if (pos < 0 || pos >= (int)s.size()) return 0;
+    unsigned char c = (unsigned char)s[pos];
+    if (c < 0x80) return (int)c;
+    size_t n = utf8_len(c);
+    int cp = 0;
+    if (n == 2) cp = c & 0x1F;
+    else if (n == 3) cp = c & 0x0F;
+    else if (n == 4) cp = c & 0x07;
+    else return (int)c;
+    for (size_t k = 1; k < n && pos + (int)k < (int)s.size(); k++) {
+        cp = (cp << 6) | ((unsigned char)s[pos + (int)k] & 0x3F);
+    }
+    return cp;
+}
+
+static bool np_mc_is_space_cp(int cp) {
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f') return true;
+    if (cp == 0x00A0 || cp == 0x1680) return true;
+    if (cp >= 0x2000 && cp <= 0x200A) return true;
+    if (cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) return true;
+    return false;
+}
+
+static bool np_mc_is_word_cp(int cp) {
+    if (cp >= 128) return true;
+    return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
+           (cp >= '0' && cp <= '9') || cp == '_';
+}
+
+static void np_mc_byte_to_lc(const std::string& text, const std::vector<int>& starts,
+                             int byte, int& line, int& col) {
+    if (byte < 0) byte = 0;
+    if (byte > (int)text.size()) byte = (int)text.size();
+    int li = (int)(std::upper_bound(starts.begin(), starts.end(), byte) - starts.begin()) - 1;
+    if (li < 0) li = 0;
+    int ls, le;
+    np_mc_line_bounds(text, starts, li, ls, le);
+    int limit = byte < le ? byte : le;
+    int p = ls;
+    int c = 0;
+    while (p < limit) {
+        p = np_mc_next_cp(text, p);
+        c++;
+    }
+    line = li + 1;
+    col = c;
+}
+
+static int np_mc_lc_to_byte(const std::string& text, const std::vector<int>& starts,
+                            int line1, int col0) {
+    int total = (int)starts.size();
+    int li = line1 - 1;
+    if (li < 0) li = 0;
+    if (li >= total) li = total - 1;
+    if (col0 < 0) col0 = 0;
+    int ls, le;
+    np_mc_line_bounds(text, starts, li, ls, le);
+    int p = ls;
+    int c = 0;
+    while (p < le && c < col0) {
+        p = np_mc_next_cp(text, p);
+        c++;
+    }
+    return p;
+}
+
+static void np_mc_dedupe(std::vector<NpMcCur>& curs) {
+    if (curs.empty()) return;
+    std::vector<NpMcCur> out;
+    std::vector<std::pair<int, int>> seen;
+    for (const auto& c : curs) {
+        int s = std::min(c.a, c.b);
+        int e = std::max(c.a, c.b);
+        bool dup = false;
+        for (const auto& k : seen) {
+            if (k.first == s && k.second == e) { dup = true; break; }
+        }
+        if (!dup) {
+            seen.push_back(std::make_pair(s, e));
+            out.push_back(c);
+        }
+    }
+    if (out.empty()) out.push_back(curs[0]);
+    curs.swap(out);
+}
+
+static int np_mc_word_left(const std::string& text, int pos) {
+    while (pos > 0) {
+        int p = np_mc_prev_cp(text, pos);
+        if (!np_mc_is_space_cp(np_mc_decode_cp(text, p))) break;
+        pos = p;
+    }
+    while (pos > 0) {
+        int p = np_mc_prev_cp(text, pos);
+        if (np_mc_is_space_cp(np_mc_decode_cp(text, p))) break;
+        pos = p;
+    }
+    return pos;
+}
+
+static int np_mc_word_right(const std::string& text, int pos) {
+    int n = (int)text.size();
+    while (pos < n && !np_mc_is_space_cp(np_mc_decode_cp(text, pos))) {
+        pos = np_mc_next_cp(text, pos);
+    }
+    while (pos < n && np_mc_is_space_cp(np_mc_decode_cp(text, pos))) {
+        pos = np_mc_next_cp(text, pos);
+    }
+    return pos;
+}
+
+static int np_mc_vert(const std::string& text, const std::vector<int>& starts,
+                      int pos, int delta) {
+    int line, col;
+    np_mc_byte_to_lc(text, starts, pos, line, col);
+    int total = (int)starts.size();
+    int tl = line + delta;
+    if (tl < 1) tl = 1;
+    if (tl > total) tl = total;
+    return np_mc_lc_to_byte(text, starts, tl, col);
+}
+
+static int np_mc_move_pos(const std::string& text, const std::vector<int>& starts,
+                          int pos, const std::string& ks, bool ctrl, int page_lines) {
+    if (ks == "Left") return ctrl ? np_mc_word_left(text, pos) : np_mc_prev_cp(text, pos);
+    if (ks == "Right") return ctrl ? np_mc_word_right(text, pos) : np_mc_next_cp(text, pos);
+    if (ks == "Up") return np_mc_vert(text, starts, pos, -1);
+    if (ks == "Down") return np_mc_vert(text, starts, pos, 1);
+    if (ks == "Prior") return np_mc_vert(text, starts, pos, -page_lines);
+    if (ks == "Next") return np_mc_vert(text, starts, pos, page_lines);
+    if (ks == "Home") {
+        if (ctrl) return 0;
+        int line, col;
+        np_mc_byte_to_lc(text, starts, pos, line, col);
+        return starts[line - 1];
+    }
+    if (ks == "End") {
+        if (ctrl) return (int)text.size();
+        int line, col;
+        np_mc_byte_to_lc(text, starts, pos, line, col);
+        int ls, le;
+        np_mc_line_bounds(text, starts, line - 1, ls, le);
+        return le;
+    }
+    return pos;
+}
+
+static std::string np_mc_indent_for_line(const std::string& line, int indent_size) {
+    std::string indent;
+    size_t i = 0;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) {
+        indent += line[i];
+        i++;
+    }
+    std::string stripped = line.substr(i);
+    if (!stripped.empty() && stripped[0] == '}') {
+        if (indent.length() >= (size_t)indent_size)
+            indent = indent.substr(0, indent.length() - indent_size);
+    }
+    size_t end = line.find_last_not_of(" \t\r\n");
+    if (end != std::string::npos && line[end] == '{')
+        indent += std::string(indent_size, ' ');
+    return indent;
+}
+
+static bool np_mc_pair_close(char open_ch, char close_ch) {
+    if (open_ch == '(') return close_ch == ')';
+    if (open_ch == '[') return close_ch == ']';
+    if (open_ch == '{') return close_ch == '}';
+    if (open_ch == '"') return close_ch == '"';
+    if (open_ch == '\'') return close_ch == '\'';
+    return false;
+}
+
+static bool np_mc_pair_map_close(char ch, char& close_ch) {
+    if (ch == '(') { close_ch = ')'; return true; }
+    if (ch == '[') { close_ch = ']'; return true; }
+    if (ch == '{') { close_ch = '}'; return true; }
+    if (ch == '"') { close_ch = '"'; return true; }
+    if (ch == '\'') { close_ch = '\''; return true; }
+    return false;
+}
+
+EXPORT char* np_mc_exec(const char* text_in, const int* cur_xy, int cur_count,
+                        const char* cmd_in, const char* arg_in,
+                        int indent_size, int auto_cpp, int page_lines,
+                        int flags, int* out_len) {
+    if (out_len) *out_len = 0;
+    std::string text = text_in ? text_in : "";
+    std::string cmd = cmd_in ? cmd_in : "";
+    std::string arg = arg_in ? arg_in : "";
+    if (indent_size <= 0) indent_size = 4;
+    if (page_lines <= 0) page_lines = 20;
+    bool shift = (flags & 1) != 0;
+    bool ctrl = (flags & 2) != 0;
+
+    std::vector<int> starts = np_mc_build_lines(text);
+    std::vector<NpMcCur> curs;
+    if (cur_xy && cur_count > 0) {
+        for (int i = 0; i < cur_count; i++) {
+            const int* p = cur_xy + i * 4;
+            int a = np_mc_lc_to_byte(text, starts, p[0], p[1]);
+            int b = np_mc_lc_to_byte(text, starts, p[2], p[3]);
+            curs.push_back({a, b});
+        }
+    }
+    if (curs.empty()) curs.push_back({0, 0});
+
+    bool handled = true;
+    bool changed = false;
+    bool has_clip = false;
+    std::string clip;
+    std::vector<NpMcEdit> edits;
+    std::vector<NpMcCur> cursors = curs;
+
+    if (cmd == "move") {
+        std::vector<NpMcCur> moved;
+        for (const auto& c : curs) {
+            int anchor, active;
+            if (shift) {
+                anchor = c.a;
+                active = np_mc_move_pos(text, starts, c.b, arg, ctrl, page_lines);
+            } else {
+                int lo = std::min(c.a, c.b);
+                int hi = std::max(c.a, c.b);
+                int np = lo;
+                if (lo != hi) {
+                    if (arg == "Left") np = lo;
+                    else if (arg == "Right") np = hi;
+                    else if (arg == "Up" || arg == "Home" || arg == "Prior")
+                        np = np_mc_move_pos(text, starts, lo, arg, ctrl, page_lines);
+                    else
+                        np = np_mc_move_pos(text, starts, hi, arg, ctrl, page_lines);
+                } else {
+                    np = np_mc_move_pos(text, starts, lo, arg, ctrl, page_lines);
+                }
+                anchor = active = np;
+            }
+            moved.push_back({anchor, active});
+        }
+        cursors = moved;
+    } else if (cmd == "insert") {
+        if (arg.empty()) {
+            handled = false;
+        } else {
+            char open_ch = 0;
+            char close_ch = 0;
+            bool is_pair = arg.size() == 1 && np_mc_pair_map_close(arg[0], close_ch);
+            if (is_pair) open_ch = arg[0];
+            for (int i = 0; i < (int)curs.size(); i++) {
+                int s = std::min(curs[i].a, curs[i].b);
+                int e = std::max(curs[i].a, curs[i].b);
+                NpMcEdit ed;
+                ed.cursor_idx = i;
+                ed.s = s;
+                ed.e = e;
+                if (is_pair) {
+                    if (s != e) {
+                        std::string selected = text.substr((size_t)s, (size_t)(e - s));
+                        ed.text = std::string(1, open_ch) + selected + std::string(1, close_ch);
+                        ed.new_a_rel = 1;
+                        ed.new_b_rel = 1 + (int)selected.size();
+                    } else {
+                        ed.text = std::string(1, open_ch) + std::string(1, close_ch);
+                        ed.new_a_rel = 1;
+                        ed.new_b_rel = 1;
+                    }
+                } else {
+                    ed.text = arg;
+                    ed.new_a_rel = (int)arg.size();
+                    ed.new_b_rel = (int)arg.size();
+                }
+                edits.push_back(ed);
+            }
+            changed = true;
+        }
+    } else if (cmd == "backspace") {
+        for (int i = 0; i < (int)curs.size(); i++) {
+            int s = std::min(curs[i].a, curs[i].b);
+            int e = std::max(curs[i].a, curs[i].b);
+            if (s != e) {
+                NpMcEdit ed = {i, s, e, "", 0, 0};
+                edits.push_back(ed);
+                continue;
+            }
+            if (s <= 0) continue;
+            int prev = np_mc_prev_cp(text, s);
+            int next = np_mc_next_cp(text, s);
+            char left_ch = text[prev];
+            char right_ch = next < (int)text.size() ? text[s] : 0;
+            if (next < (int)text.size() && np_mc_pair_close(left_ch, right_ch)) {
+                NpMcEdit ed = {i, prev, next, "", 0, 0};
+                edits.push_back(ed);
+            } else {
+                NpMcEdit ed = {i, prev, s, "", 0, 0};
+                edits.push_back(ed);
+            }
+        }
+        changed = !edits.empty();
+        if (!changed) handled = true;
+    } else if (cmd == "delete") {
+        for (int i = 0; i < (int)curs.size(); i++) {
+            int s = std::min(curs[i].a, curs[i].b);
+            int e = std::max(curs[i].a, curs[i].b);
+            if (s != e) {
+                NpMcEdit ed = {i, s, e, "", 0, 0};
+                edits.push_back(ed);
+            } else if (s < (int)text.size()) {
+                int next = np_mc_next_cp(text, s);
+                NpMcEdit ed = {i, s, next, "", 0, 0};
+                edits.push_back(ed);
+            }
+        }
+        changed = !edits.empty();
+    } else if (cmd == "enter") {
+        for (int i = 0; i < (int)curs.size(); i++) {
+            int s = std::min(curs[i].a, curs[i].b);
+            int e = std::max(curs[i].a, curs[i].b);
+            std::string indent;
+            if (auto_cpp) {
+                int line, col;
+                np_mc_byte_to_lc(text, starts, s, line, col);
+                int ls, le;
+                np_mc_line_bounds(text, starts, line - 1, ls, le);
+                std::string line_text = text.substr((size_t)ls, (size_t)(le - ls));
+                indent = np_mc_indent_for_line(line_text, indent_size);
+            }
+            std::string txt = "\n" + indent;
+            NpMcEdit ed = {i, s, e, txt, (int)txt.size(), (int)txt.size()};
+            edits.push_back(ed);
+        }
+        changed = true;
+    } else if (cmd == "tab") {
+        bool any_sel = false;
+        for (const auto& c : curs) if (c.a != c.b) { any_sel = true; break; }
+        std::string spaces((size_t)indent_size, ' ');
+        if (!any_sel) {
+            for (int i = 0; i < (int)curs.size(); i++) {
+                int p = curs[i].b;
+                NpMcEdit ed = {i, p, p, spaces, indent_size, indent_size};
+                edits.push_back(ed);
+            }
+            changed = true;
+        } else {
+            std::vector<char> marked(starts.size(), 0);
+            for (const auto& c : curs) {
+                int lo = std::min(c.a, c.b);
+                int hi = std::max(c.a, c.b);
+                int l1, c1, l2, c2;
+                np_mc_byte_to_lc(text, starts, lo, l1, c1);
+                np_mc_byte_to_lc(text, starts, hi, l2, c2);
+                if (l2 > l1 && c2 == 0) l2--;
+                for (int ln = l1; ln <= l2; ln++) {
+                    if (ln >= 1 && ln <= (int)starts.size()) marked[ln - 1] = 1;
+                }
+            }
+            for (int li = 0; li < (int)starts.size(); li++) {
+                if (!marked[li]) continue;
+                NpMcEdit ed = {-1, starts[li], starts[li], spaces, 0, 0};
+                edits.push_back(ed);
+            }
+            changed = !edits.empty();
+        }
+    } else if (cmd == "dedent") {
+        std::vector<char> marked(starts.size(), 0);
+        for (const auto& c : curs) {
+            int lo = std::min(c.a, c.b);
+            int hi = std::max(c.a, c.b);
+            int l1, c1, l2, c2;
+            np_mc_byte_to_lc(text, starts, lo, l1, c1);
+            np_mc_byte_to_lc(text, starts, hi, l2, c2);
+            if (l2 > l1 && c2 == 0) l2--;
+            for (int ln = l1; ln <= l2; ln++) {
+                if (ln >= 1 && ln <= (int)starts.size()) marked[ln - 1] = 1;
+            }
+        }
+        for (int li = 0; li < (int)starts.size(); li++) {
+            if (!marked[li]) continue;
+            int ls, le;
+            np_mc_line_bounds(text, starts, li, ls, le);
+            int cnt = 0;
+            if (ls < le && text[ls] == '\t') {
+                cnt = 1;
+            } else {
+                while (ls + cnt < le && text[ls + cnt] == ' ' && cnt < indent_size) cnt++;
+            }
+            if (cnt > 0) {
+                NpMcEdit ed = {-1, ls, ls + cnt, "", 0, 0};
+                edits.push_back(ed);
+            }
+        }
+        changed = !edits.empty();
+    } else if (cmd == "paste") {
+        if (arg.empty()) {
+            handled = false;
+        } else {
+            for (int i = 0; i < (int)curs.size(); i++) {
+                int s = std::min(curs[i].a, curs[i].b);
+                int e = std::max(curs[i].a, curs[i].b);
+                NpMcEdit ed = {i, s, e, arg, (int)arg.size(), (int)arg.size()};
+                edits.push_back(ed);
+            }
+            changed = true;
+        }
+    } else if (cmd == "copy" || cmd == "cut") {
+        std::vector<std::pair<int, int>> ranges;
+        for (const auto& c : curs) {
+            if (c.a != c.b) {
+                ranges.push_back(std::make_pair(std::min(c.a, c.b), std::max(c.a, c.b)));
+            }
+        }
+        std::sort(ranges.begin(), ranges.end());
+        if (!ranges.empty()) {
+            std::string joined;
+            for (size_t k = 0; k < ranges.size(); k++) {
+                if (k) joined += "\n";
+                joined += text.substr((size_t)ranges[k].first,
+                                      (size_t)(ranges[k].second - ranges[k].first));
+            }
+            has_clip = true;
+            clip = joined;
+        }
+        if (cmd == "cut" && has_clip) {
+            for (int i = 0; i < (int)curs.size(); i++) {
+                int s = std::min(curs[i].a, curs[i].b);
+                int e = std::max(curs[i].a, curs[i].b);
+                if (s != e) {
+                    NpMcEdit ed = {i, s, e, "", 0, 0};
+                    edits.push_back(ed);
+                }
+            }
+            changed = !edits.empty();
+        }
+    } else if (cmd == "add_at") {
+        int line = 1, col = 0;
+        size_t comma = arg.find(',');
+        if (comma != std::string::npos) {
+            line = atoi(arg.substr(0, comma).c_str());
+            col = atoi(arg.substr(comma + 1).c_str());
+        }
+        int t = np_mc_lc_to_byte(text, starts, line, col);
+        bool dup = false;
+        for (const auto& c : curs) {
+            int cs = std::min(c.a, c.b);
+            int ce = std::max(c.a, c.b);
+            if (cs == t && ce == t) { dup = true; break; }
+        }
+        if (!dup) cursors.push_back({t, t});
+    } else if (cmd == "add_above" || cmd == "add_below") {
+        bool have = false;
+        int top_line = 0, top_col = 0, bottom_line = 0, bottom_col = 0;
+        for (const auto& c : curs) {
+            int ln, cl;
+            np_mc_byte_to_lc(text, starts, c.b, ln, cl);
+            if (!have) {
+                have = true;
+                top_line = bottom_line = ln;
+                top_col = bottom_col = cl;
+            } else {
+                if (ln < top_line || (ln == top_line && cl < top_col)) {
+                    top_line = ln; top_col = cl;
+                }
+                if (ln > bottom_line || (ln == bottom_line && cl > bottom_col)) {
+                    bottom_line = ln; bottom_col = cl;
+                }
+            }
+        }
+        int target_line = 0, target_col = 0;
+        if (have) {
+            if (cmd == "add_above") {
+                target_line = top_line - 1;
+                target_col = top_col;
+            } else {
+                target_line = bottom_line + 1;
+                target_col = bottom_col;
+            }
+        }
+        int total = (int)starts.size();
+        if (!have || target_line < 1 || target_line > total) {
+            handled = false;
+        } else {
+            int t = np_mc_lc_to_byte(text, starts, target_line, target_col);
+            bool dup = false;
+            for (const auto& c : curs) {
+                int cs = std::min(c.a, c.b);
+                int ce = std::max(c.a, c.b);
+                if (cs == t && ce == t) { dup = true; break; }
+            }
+            if (!dup) cursors.push_back({t, t});
+        }
+    } else if (cmd == "add_next") {
+        if (curs[0].a != curs[0].b) {
+            int ps = std::min(curs[0].a, curs[0].b);
+            int pe = std::max(curs[0].a, curs[0].b);
+            std::string needle = text.substr((size_t)ps, (size_t)(pe - ps));
+            int cp_len = 0;
+            for (int p = 0; p < (int)needle.size(); p = np_mc_next_cp(needle, p)) cp_len++;
+            if (needle.empty() || needle.find('\n') != std::string::npos || cp_len > 200) {
+                handled = false;
+            } else {
+                std::vector<std::pair<int, int>> existing;
+                int max_end = 0;
+                for (const auto& c : curs) {
+                    int cs = std::min(c.a, c.b);
+                    int ce = std::max(c.a, c.b);
+                    existing.push_back(std::make_pair(cs, ce));
+                    if (ce > max_end) max_end = ce;
+                }
+                std::vector<int> positions;
+                int step = std::max(1, (int)needle.size());
+                size_t p = text.find(needle, 0);
+                while (p != std::string::npos) {
+                    positions.push_back((int)p);
+                    p = text.find(needle, p + (size_t)step);
+                }
+                int picked = -1;
+                for (int pos : positions) {
+                    std::pair<int, int> pair(pos, pos + (int)needle.size());
+                    if (pos >= max_end &&
+                        std::find(existing.begin(), existing.end(), pair) == existing.end()) {
+                        picked = pos;
+                        break;
+                    }
+                }
+                if (picked < 0) {
+                    for (int pos : positions) {
+                        std::pair<int, int> pair(pos, pos + (int)needle.size());
+                        if (std::find(existing.begin(), existing.end(), pair) == existing.end()) {
+                            picked = pos;
+                            break;
+                        }
+                    }
+                }
+                if (picked < 0) {
+                    handled = false;
+                } else {
+                    cursors.push_back({picked, picked + (int)needle.size()});
+                }
+            }
+        } else {
+            int off = curs[0].b;
+            int base = -1;
+            if (off > 0) {
+                int prev = np_mc_prev_cp(text, off);
+                if (np_mc_is_word_cp(np_mc_decode_cp(text, prev))) base = off;
+            }
+            if (base < 0 && off < (int)text.size()) {
+                if (np_mc_is_word_cp(np_mc_decode_cp(text, off))) base = off;
+            }
+            if (base < 0) {
+                handled = false;
+            } else {
+                int start = base;
+                while (start > 0) {
+                    int prev = np_mc_prev_cp(text, start);
+                    if (!np_mc_is_word_cp(np_mc_decode_cp(text, prev))) break;
+                    start = prev;
+                }
+                int end = base;
+                while (end < (int)text.size() && np_mc_is_word_cp(np_mc_decode_cp(text, end))) {
+                    end = np_mc_next_cp(text, end);
+                }
+                if (start == end) {
+                    handled = false;
+                } else {
+                    cursors[0].a = start;
+                    cursors[0].b = end;
+                }
+            }
+        }
+    } else if (cmd == "dedupe") {
+    } else {
+        handled = false;
+    }
+
+    std::vector<NpMcOpInfo> ops_info;
+    std::vector<NpMcCur> final_cur = cursors;
+    std::string final_text = text;
+    std::vector<int> final_starts = starts;
+
+    if (!edits.empty()) {
+        std::sort(edits.begin(), edits.end(), [](const NpMcEdit& a, const NpMcEdit& b) {
+            if (a.s != b.s) return a.s > b.s;
+            return a.e > b.e;
+        });
+        std::vector<NpMcEdit> kept;
+        int last_start = -1;
+        for (const auto& ed : edits) {
+            if (last_start >= 0 && ed.e > last_start) continue;
+            kept.push_back(ed);
+            last_start = ed.s;
+        }
+        for (const auto& ed : kept) {
+            int sl, sc, el, ec;
+            np_mc_byte_to_lc(text, starts, ed.s, sl, sc);
+            np_mc_byte_to_lc(text, starts, ed.e, el, ec);
+            ops_info.push_back({sl, sc, el, ec, ed.text});
+        }
+        std::string work = text;
+        std::vector<NpMcCur> sim = curs;
+        for (const auto& ed : kept) {
+            int del_len = ed.e - ed.s;
+            work.replace((size_t)ed.s, (size_t)del_len, ed.text);
+            int delta = (int)ed.text.size() - del_len;
+            for (int j = 0; j < (int)sim.size(); j++) {
+                if (j == ed.cursor_idx) continue;
+                auto adjust = [&](int p) -> int {
+                    if (p >= ed.e) return p + delta;
+                    if (p > ed.s && p < ed.e) {
+                        return ed.s + std::min(p - ed.s, (int)ed.text.size());
+                    }
+                    return p;
+                };
+                sim[j].a = adjust(sim[j].a);
+                sim[j].b = adjust(sim[j].b);
+            }
+            if (ed.cursor_idx >= 0 && ed.cursor_idx < (int)sim.size()) {
+                sim[ed.cursor_idx].a = ed.s + ed.new_a_rel;
+                sim[ed.cursor_idx].b = ed.s + ed.new_b_rel;
+            }
+        }
+        final_cur = sim;
+        final_text = work;
+        final_starts = np_mc_build_lines(final_text);
+        changed = !kept.empty();
+    }
+
+    np_mc_dedupe(final_cur);
+
+    std::string out = "{\"ok\":1,\"handled\":";
+    out += handled ? "1" : "0";
+    out += ",\"changed\":";
+    out += changed ? "1" : "0";
+    out += ",\"has_clipboard\":";
+    out += has_clip ? "1" : "0";
+    out += ",\"clipboard\":\"";
+    out += np_mc_json_escape(clip);
+    out += "\",\"ops\":[";
+    for (size_t i = 0; i < ops_info.size(); i++) {
+        if (i) out += ",";
+        const auto& op = ops_info[i];
+        out += "{\"sl\":" + std::to_string(op.sl) +
+               ",\"sc\":" + std::to_string(op.sc) +
+               ",\"el\":" + std::to_string(op.el) +
+               ",\"ec\":" + std::to_string(op.ec) +
+               ",\"text\":\"" + np_mc_json_escape(op.text) + "\"}";
+    }
+    out += "],\"cursors\":[";
+    for (size_t i = 0; i < final_cur.size(); i++) {
+        if (i) out += ",";
+        int al, ac, bl, bc;
+        np_mc_byte_to_lc(final_text, final_starts, final_cur[i].a, al, ac);
+        np_mc_byte_to_lc(final_text, final_starts, final_cur[i].b, bl, bc);
+        out += "[" + std::to_string(al) + "," + std::to_string(ac) + "," +
+               std::to_string(bl) + "," + std::to_string(bc) + "]";
+    }
+    out += "]}";
+    return dup_string(out, out_len);
 }
