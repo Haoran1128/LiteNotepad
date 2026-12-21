@@ -45,10 +45,8 @@ class NotepadCore:
         ]
         lib.np_get_language_name.restype = C
         lib.np_get_language_name.argtypes = [C, C]
-        self.has_language_capabilities = hasattr(lib, "np_language_capabilities")
-        if self.has_language_capabilities:
-            lib.np_language_capabilities.restype = ctypes.c_int
-            lib.np_language_capabilities.argtypes = [C, C]
+        lib.np_language_capabilities.restype = ctypes.c_int
+        lib.np_language_capabilities.argtypes = [C, C]
         lib.np_find_all.restype = P(I)
         lib.np_find_all.argtypes = [C, C, I, I, P(I)]
         lib.np_replace_all.restype = P(ctypes.c_char)
@@ -81,6 +79,10 @@ class NotepadCore:
         lib.np_free.argtypes = [ctypes.c_void_p]
         lib.np_diff_text.restype = P(ctypes.c_char)
         lib.np_diff_text.argtypes = [C, C, P(I)]
+        lib.np_diff_view.restype = P(ctypes.c_char)
+        lib.np_diff_view.argtypes = [C, C, P(I)]
+        lib.np_markdown_to_html.restype = P(ctypes.c_char)
+        lib.np_markdown_to_html.argtypes = [C, P(I)]
         lib.np_convert_case.restype = P(ctypes.c_char)
         lib.np_convert_case.argtypes = [C, I, P(I)]
         lib.np_add_line_numbers.restype = P(ctypes.c_char)
@@ -89,10 +91,8 @@ class NotepadCore:
         lib.np_remove_line_numbers.argtypes = [C, P(I)]
         lib.np_get_indent.restype = P(C)
         lib.np_get_indent.argtypes = [C, I, P(I)]
-        self.has_scan_symbols = hasattr(lib, "np_scan_symbols")
-        if self.has_scan_symbols:
-            lib.np_scan_symbols.restype = P(ctypes.c_char)
-            lib.np_scan_symbols.argtypes = [C, C, C, P(I)]
+        lib.np_scan_symbols.restype = P(ctypes.c_char)
+        lib.np_scan_symbols.argtypes = [C, C, C, P(I)]
         self.lib = lib
         lib.np_macro_create.restype = ctypes.c_void_p
         lib.np_macro_create.argtypes = []
@@ -202,30 +202,14 @@ class NotepadCore:
             pass
         return ""
     def language_capabilities(self, filename="", forced_lang=""):
-        if getattr(self, "has_language_capabilities", False):
-            try:
-                mask = int(self.lib.np_language_capabilities(
-                    (filename or "").encode("utf-8"),
-                    (forced_lang or "").encode("utf-8")
-                ))
-                return {
-                    "highlight": bool(mask & 1),
-                    "function_list": bool(mask & 2),
-                    "autocomplete": bool(mask & 4),
-                }
-            except Exception:
-                pass
-        name = self.get_language_name(filename, forced_lang)
-        if not name or name == "Text":
-            return {"highlight": False, "function_list": False, "autocomplete": False}
-        symbol_langs = {
-            "C++", "Python", "JavaScript/TypeScript", "Java/C#/Kotlin/Scala/Groovy",
-            "Swift", "Go", "Rust", "PHP", "Ruby", "Lua", "Shell", "Batch/PowerShell",
-        }
+        mask = int(self.lib.np_language_capabilities(
+            (filename or "").encode("utf-8"),
+            (forced_lang or "").encode("utf-8")
+        ))
         return {
-            "highlight": True,
-            "function_list": name in symbol_langs,
-            "autocomplete": name not in ("Markdown", "Diff"),
+            "highlight": bool(mask & 1),
+            "function_list": bool(mask & 2),
+            "autocomplete": bool(mask & 4),
         }
     def cpp_highlight(self, text):
         return self.syntax_highlight(text, "file.cpp", "cpp")
@@ -345,48 +329,43 @@ class NotepadCore:
     def scan_symbols(self, text, filename="", forced_lang=""):
         if not text:
             return []
-        if not getattr(self, "has_scan_symbols", False):
-            return None
-        try:
-            cnt = ctypes.c_int(0)
-            ptr = self.lib.np_scan_symbols(
-                text.encode("utf-8"),
-                (filename or "").encode("utf-8"),
-                (forced_lang or "").encode("utf-8"),
-                ctypes.byref(cnt)
-            )
-            if not ptr:
-                return []
-            raw = ctypes.string_at(ptr).decode("utf-8", errors="replace")
-            self.lib.np_free(ptr)
-            data = json.loads(raw)
-            if not isinstance(data, list):
-                return []
-            out = []
-            for item in data:
-                if not isinstance(item, dict):
-                    continue
-                name = item.get("name")
-                if not name:
-                    continue
-                try:
-                    line = int(item.get("line", 1))
-                except (TypeError, ValueError):
-                    line = 1
-                try:
-                    depth = int(item.get("depth", 0))
-                except (TypeError, ValueError):
-                    depth = 0
-                out.append({
-                    "name": str(name),
-                    "kind": "class" if item.get("kind") == "class" else "function",
-                    "detail": str(item.get("detail", "") or ""),
-                    "line": max(1, line),
-                    "depth": max(0, depth),
-                })
-            return out
-        except Exception:
+        cnt = ctypes.c_int(0)
+        ptr = self.lib.np_scan_symbols(
+            text.encode("utf-8"),
+            (filename or "").encode("utf-8"),
+            (forced_lang or "").encode("utf-8"),
+            ctypes.byref(cnt)
+        )
+        if not ptr:
             return []
+        raw = ctypes.string_at(ptr).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            return []
+        out = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not name:
+                continue
+            try:
+                line = int(item.get("line", 1))
+            except (TypeError, ValueError):
+                line = 1
+            try:
+                depth = int(item.get("depth", 0))
+            except (TypeError, ValueError):
+                depth = 0
+            out.append({
+                "name": str(name),
+                "kind": "class" if item.get("kind") == "class" else "function",
+                "detail": str(item.get("detail", "") or ""),
+                "line": max(1, line),
+                "depth": max(0, depth),
+            })
+        return out
     def find_word(self, text, word):
         if not text or not word: return []
         cnt = ctypes.c_int(0)
@@ -466,6 +445,24 @@ class NotepadCore:
         n = ctypes.c_int(0)
         ptr = self.lib.np_diff_text(text1.encode("utf-8"), text2.encode("utf-8"), ctypes.byref(n))
         if not ptr: return None
+        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        return out
+    def diff_view(self, text1, text2):
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_diff_view((text1 or "").encode("utf-8"), (text2 or "").encode("utf-8"), ctypes.byref(n))
+        if not ptr:
+            return None
+        raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        return json.loads(raw)
+    def markdown_to_html(self, text):
+        if not text:
+            return ""
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_markdown_to_html(text.encode("utf-8"), ctypes.byref(n))
+        if not ptr:
+            return None
         out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out

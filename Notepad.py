@@ -7,7 +7,6 @@ import webbrowser
 import locale
 import multiprocessing
 import pickle
-import difflib
 import threading
 import queue
 import time
@@ -19,18 +18,6 @@ try:
     import winreg
 except ImportError:
     winreg = None
-_mistune = None
-HAS_MISTUNE = None
-def get_mistune():
-    global _mistune, HAS_MISTUNE
-    if HAS_MISTUNE is None:
-        try:
-            import mistune
-            _mistune = mistune
-            HAS_MISTUNE = True
-        except ImportError:
-            HAS_MISTUNE = False
-    return _mistune if HAS_MISTUNE else None
 from notepad_core import get_core, TAG_BY_ID, NpLexerState
 APP_NAME = "Notepad"
 FILE_TYPES = [
@@ -57,7 +44,7 @@ LARGE_FILE_THRESHOLD = 2 * 1024 * 1024
 EXTERNAL_CHANGE_CHECK_MS = 1200
 CPP_EXTS = {".cpp", ".h", ".hpp", ".c", ".cc", ".cxx", ".hxx"}
 LIGHT = {
-    "bg":"#ffffff","fg":"#1f2328","insert":"#000000","select_bg":"#cce8ff","select_fg":"#000000","status_bg":"#f3f3f3","status_fg":"#333333","menu_bg":"#f5f5f5","menu_fg":"#111111","active_bg":"#e5f3ff","active_fg":"#000000","btn_bg":"#f0f0f0","btn_fg":"#000000","btn_active":"#e0e0e0","entry_bg":"#f7f7f7","entry_border":"#cccccc","border":"#e0e0e0","line_num_bg":"#f8f8f8","line_num_fg":"#999999","caret_line":"#ededed","modified_bar":"#4285d4","bracket_match_bg":"#b4d8ff",
+    "bg":"#ffffff","fg":"#1f2328","insert":"#000000","select_bg":"#cce8ff","select_fg":"#000000","status_bg":"#f3f3f3","status_fg":"#333333","menu_bg":"#f5f5f5","menu_fg":"#111111","active_bg":"#e5f3ff","active_fg":"#000000","btn_bg":"#f0f0f0","btn_fg":"#000000","btn_active":"#e0e0e0","entry_bg":"#f7f7f7","entry_border":"#cccccc","border":"#e0e0e0","line_num_bg":"#f8f8f8","line_num_fg":"#999999","caret_line":"#ededed","modified_bar":"#4285d4","bracket_match_bg":"#b4d8ff","bookmark_bg":"#fff3c4","bookmark_bar":"#c98a00",
     "search_hit_bg":"#fff280","search_hit_dark_bg":"#605000",
     "cpp_keyword":"#0000ff","cpp_type":"#2b91af","cpp_comment":"#008000","cpp_string":"#a31515","cpp_number":"#09885a","cpp_preproc":"#ff00ff","word_highlight_bg":"#e8e8e8",
     "lang_keyword":"#0000ff","lang_class":"#2b91af","lang_func":"#a71d5d",
@@ -88,7 +75,7 @@ LIGHT = {
     "notebook_trough": "#ffffff",
 }
 DARK = {
-    "bg":"#1e1e1e","fg":"#d4d4d4","insert":"#ffffff","select_bg":"#264f78","select_fg":"#ffffff","status_bg":"#2d2d2d","status_fg":"#cccccc","menu_bg":"#2d2d2d","menu_fg":"#dddddd","active_bg":"#094771","active_fg":"#ffffff","btn_bg":"#333333","btn_fg":"#ffffff","btn_active":"#444444","entry_bg":"#252526","entry_border":"#3c3c3c","border":"#3c3c3c","line_num_bg":"#252526","line_num_fg":"#858585","caret_line":"#333333","modified_bar":"#5899e2","bracket_match_bg":"#3e5a78",
+    "bg":"#1e1e1e","fg":"#d4d4d4","insert":"#ffffff","select_bg":"#264f78","select_fg":"#ffffff","status_bg":"#2d2d2d","status_fg":"#cccccc","menu_bg":"#2d2d2d","menu_fg":"#dddddd","active_bg":"#094771","active_fg":"#ffffff","btn_bg":"#333333","btn_fg":"#ffffff","btn_active":"#444444","entry_bg":"#252526","entry_border":"#3c3c3c","border":"#3c3c3c","line_num_bg":"#252526","line_num_fg":"#858585","caret_line":"#333333","modified_bar":"#5899e2","bracket_match_bg":"#3e5a78","bookmark_bg":"#3a3320","bookmark_bar":"#e0b341",
     "search_hit_bg":"#fff280","search_hit_dark_bg":"#605000",
     "cpp_keyword":"#569cd6","cpp_type":"#4ec9b0","cpp_comment":"#6a9955","cpp_string":"#ce9178","cpp_number":"#b5cea8","cpp_preproc":"#c586c0","word_highlight_bg":"#3a3a3a",
     "lang_keyword":"#569cd6","lang_class":"#4ec9b0","lang_func":"#dcdcaa",
@@ -142,7 +129,7 @@ class MacroRecorder:
         self.editor = editor
         self.core = editor.core if editor else None
         self._handle = None
-        if self.core and hasattr(self.core, "macro_create"):
+        if self.core:
             self._handle = self.core.macro_create()
     @property
     def recording(self):
@@ -846,13 +833,20 @@ class EncodingSelectDialog(tk.Toplevel):
         for box in self.box_widgets:
             draw_modern_checkbox(box, self.choice_var.get() == box.text, c, c["bg"])
 class GoToLineDialog(tk.Toplevel):
-    def __init__(self, parent, max_line, dark=False):
+    def __init__(self, parent, max_line, dark=False, bookmark_count=0, initial_focus="line"):
         super().__init__(parent)
         self.title("Go to Line")
         self.transient(parent)
+        try:
+            self.attributes("-topmost", parent.attributes("-topmost"))
+        except tk.TclError:
+            pass
         self.resizable(False, False)
         self.result = None
+        self.result_kind = "line"
         self.dark = dark
+        self.bookmark_count = int(bookmark_count or 0)
+        self._last_field = "line"
         c = DARK if dark else LIGHT
         self.configure(bg=c["bg"])
         lbl = tk.Label(self, text=f"Line number (1 - {max_line}):", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9))
@@ -861,15 +855,55 @@ class GoToLineDialog(tk.Toplevel):
                               relief="flat", highlightthickness=1, highlightbackground=c["entry_border"],
                               highlightcolor=c["active_bg"], font=("Segoe UI", 9))
         self.entry.pack(padx=20, pady=5, fill="x")
-        self.entry.focus_set()
+        self.entry.bind("<FocusIn>", lambda e: setattr(self, "_last_field", "line"))
+        if self.bookmark_count > 0:
+            bm_lbl = tk.Label(self, text=f"Bookmark highlight # (1 - {self.bookmark_count}):",
+                              bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9))
+            bm_lbl.pack(padx=20, pady=(8, 5))
+            self.bookmark_entry = tk.Entry(self, bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
+                                           relief="flat", highlightthickness=1, highlightbackground=c["entry_border"],
+                                           highlightcolor=c["active_bg"], font=("Segoe UI", 9))
+            self.bookmark_entry.pack(padx=20, pady=5, fill="x")
+            self.bookmark_entry.bind("<FocusIn>", lambda e: setattr(self, "_last_field", "bookmark"))
+        else:
+            bm_lbl = tk.Label(self, text="Bookmark highlight #: no bookmarks",
+                              bg=c["bg"], fg=c["line_num_fg"], font=("Segoe UI", 9))
+            bm_lbl.pack(padx=20, pady=(8, 5))
+            self.bookmark_entry = tk.Entry(self, bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
+                                           relief="flat", highlightthickness=1, highlightbackground=c["entry_border"],
+                                           highlightcolor=c["active_bg"], font=("Segoe UI", 9), state="disabled")
+            self.bookmark_entry.pack(padx=20, pady=5, fill="x")
+        if initial_focus == "bookmark" and self.bookmark_count > 0:
+            self.bookmark_entry.focus_set()
+            self._last_field = "bookmark"
+        else:
+            self.entry.focus_set()
         btn_frame = tk.Frame(self, bg=c["bg"])
         btn_frame.pack(padx=20, pady=(10, 15), fill="x")
         def go():
-            text = self.entry.get().strip()
-            if not text.isdigit() or not (1 <= int(text) <= max_line):
+            raw_line = self.entry.get().strip()
+            raw_bm = self.bookmark_entry.get().strip() if self.bookmark_count > 0 else ""
+            pick_bookmark = (self._last_field == "bookmark" and raw_bm) or (not raw_line and raw_bm)
+            if pick_bookmark:
+                try:
+                    num = int(raw_bm)
+                except ValueError:
+                    num = None
+                if num is None or not (1 <= num <= self.bookmark_count):
+                    ModernMessageBox(self, "Error", "Invalid bookmark highlight number.", dark=self.dark)
+                    return
+                self.result = num - 1
+                self.result_kind = "bookmark"
+                self.destroy()
+                return
+            if not raw_line:
                 ModernMessageBox(self, "Error", "Invalid line number.", dark=self.dark)
                 return
-            self.result = int(text)
+            if not raw_line.isdigit() or not (1 <= int(raw_line) <= max_line):
+                ModernMessageBox(self, "Error", "Invalid line number.", dark=self.dark)
+                return
+            self.result = int(raw_line)
+            self.result_kind = "line"
             self.destroy()
         def get_c(): return DARK if self.dark else LIGHT
         btn_go, _ = create_flat_button(btn_frame, "Go", go, get_c)
@@ -879,7 +913,7 @@ class GoToLineDialog(tk.Toplevel):
         self.bind("<Return>", lambda e: go())
         self.bind("<Escape>", lambda e: self.destroy())
         self.update_idletasks()
-        w, h = 300, self.winfo_height()
+        w, h = 320, self.winfo_height()
         x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
         y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
         self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
@@ -1409,18 +1443,9 @@ class ModernFindDialog(tk.Toplevel):
         except tk.TclError:
             return ""
     def _compute_ranges(self, full_text, needle, use_re, match_case):
-        ranges = None
-        try:
-            ranges = self._core.find_all(full_text, needle, bool(use_re), bool(match_case))
-        except Exception:
-            ranges = None
+        ranges = self._core.find_all(full_text, needle, bool(use_re), bool(match_case))
         if ranges is None:
-            try:
-                flags = 0 if match_case else re.IGNORECASE
-                pat = re.compile(needle if use_re else re.escape(needle), flags)
-                return [(m.start(), m.end()) for m in pat.finditer(full_text)]
-            except Exception:
-                return []
+            return []
         return [(int(s), int(e)) for s, e in ranges]
     def _apply_ranges(self, ranges):
         try:
@@ -2087,7 +2112,7 @@ class AutocompletePopup(tk.Toplevel):
 
 
 class FileDiffDialog(tk.Toplevel):
-    def __init__(self, parent, core=None, dark=False):
+    def __init__(self, parent, core, dark=False):
         super().__init__(parent)
         self.core = core
         self.title("File Compare (Diff)")
@@ -2117,6 +2142,10 @@ class FileDiffDialog(tk.Toplevel):
         btn_b.pack(side="left", padx=4)
         btn_cmp, _ = create_flat_button(top_frame, "Compare", self.do_diff, get_c)
         btn_cmp.pack(side="left", padx=4)
+        self.stats_var = tk.StringVar(value="Open two files and click Compare")
+        self.stats_label = tk.Label(top_frame, textvariable=self.stats_var, bg=c["bg"],
+                                    fg=c["status_fg"], font=("Segoe UI", 9), anchor="e")
+        self.stats_label.pack(side="right", padx=8)
 
         self.body = tk.Frame(self, bg=c["bg"])
         self.body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -2288,25 +2317,10 @@ class FileDiffDialog(tk.Toplevel):
         ln.create_line(w - 1, 0, w - 1, ln_h, fill=c["border"], width=1)
 
     def _read_file_lines(self, path):
-        if self.core is not None and hasattr(self.core, "read_file"):
-            try:
-                content, enc, disp, le = self.core.read_file(path)
-                if content is not None:
-                    return content.splitlines()
-            except Exception:
-                pass
-        enc = "utf-8"
-        try:
-            with open(path, "rb") as f:
-                raw = f.read(4)
-            if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-                enc = "utf-16"
-            elif raw.startswith(b"\xef\xbb\xbf"):
-                enc = "utf-8-sig"
-        except Exception:
-            pass
-        with open(path, "r", encoding=enc, errors="replace") as f:
-            return f.read().splitlines()
+        content, enc, disp, le = self.core.read_file(path)
+        if content is None:
+            raise OSError(f"Failed to read file: {path}")
+        return content.splitlines()
 
     def load_file_a(self):
         path = filedialog.askopenfilename(title="Select File A", filetypes=FILE_TYPES)
@@ -2320,6 +2334,7 @@ class FileDiffDialog(tk.Toplevel):
         self.txt_a.insert("1.0", "\n".join(self.file1_lines))
         self.txt_a.yview_moveto(0.0)
         self.map_a = list(range(1, len(self.file1_lines) + 1))
+        self.stats_var.set("Click Compare to update statistics")
         self._update_gutter_widths()
         self._draw_diff_gutter("a")
 
@@ -2335,116 +2350,69 @@ class FileDiffDialog(tk.Toplevel):
         self.txt_b.insert("1.0", "\n".join(self.file2_lines))
         self.txt_b.yview_moveto(0.0)
         self.map_b = list(range(1, len(self.file2_lines) + 1))
+        self.stats_var.set("Click Compare to update statistics")
         self._update_gutter_widths()
         self._draw_diff_gutter("b")
 
-    def _apply_diff_script(self, diff_str):
+    def _set_diff_stats(self, stats):
+        if not isinstance(stats, dict):
+            self.stats_var.set("")
+            return
+        added = int(stats.get("added", 0))
+        deleted = int(stats.get("deleted", 0))
+        modified = int(stats.get("modified", 0))
+        hunks = int(stats.get("hunks", 0))
+        lines_a = int(stats.get("lines_a", 0))
+        lines_b = int(stats.get("lines_b", 0))
+        similarity = float(stats.get("similarity", 100.0))
+        if added == 0 and deleted == 0 and modified == 0:
+            self.stats_var.set(
+                f"Identical   Lines: {lines_a} -> {lines_b}   Similarity: {similarity:.1f}%"
+            )
+        else:
+            self.stats_var.set(
+                f"Added: {added}   Deleted: {deleted}   Modified: {modified}   "
+                f"Changes: {hunks}   Lines: {lines_a} -> {lines_b}   Similarity: {similarity:.1f}%"
+            )
+
+    def _apply_diff_view(self, view):
         self.txt_a.delete("1.0", tk.END)
         self.txt_b.delete("1.0", tk.END)
-        map_a = []
-        map_b = []
-        a_parts = []
-        b_parts = []
-        del_ranges = []
-        add_ranges = []
-        na = nb = 0
-        line_no = 1
-        del_start = None
-        add_start = None
-        for line in diff_str.splitlines():
-            prefix = line[:2]
-            content = line[2:] if len(line) >= 2 else ""
-            if prefix == "- ":
-                na += 1
-                map_a.append(na)
-                map_b.append(None)
-                a_parts.append(content + "\n")
-                b_parts.append("\n")
-                if del_start is None:
-                    del_start = line_no
-                if add_start is not None:
-                    add_ranges.append((add_start, line_no))
-                    add_start = None
-            elif prefix == "+ ":
-                nb += 1
-                map_a.append(None)
-                map_b.append(nb)
-                a_parts.append("\n")
-                b_parts.append(content + "\n")
-                if add_start is None:
-                    add_start = line_no
-                if del_start is not None:
-                    del_ranges.append((del_start, line_no))
-                    del_start = None
-            else:
-                na += 1
-                nb += 1
-                map_a.append(na)
-                map_b.append(nb)
-                a_parts.append(content + "\n")
-                b_parts.append(content + "\n")
-                if del_start is not None:
-                    del_ranges.append((del_start, line_no))
-                    del_start = None
-                if add_start is not None:
-                    add_ranges.append((add_start, line_no))
-                    add_start = None
-            line_no += 1
-        if del_start is not None:
-            del_ranges.append((del_start, line_no))
-        if add_start is not None:
-            add_ranges.append((add_start, line_no))
-        self.txt_a.insert("1.0", "".join(a_parts))
-        self.txt_b.insert("1.0", "".join(b_parts))
+        del_ranges = view.get("del_ranges") or []
+        add_ranges = view.get("add_ranges") or []
+        self.txt_a.insert("1.0", view.get("a_text", ""))
+        self.txt_b.insert("1.0", view.get("b_text", ""))
         try:
             for s, e in del_ranges:
-                self.txt_a.tag_add("del_line", f"{s}.0", f"{e}.0")
+                self.txt_a.tag_add("del_line", f"{int(s)}.0", f"{int(e)}.0")
             for s, e in add_ranges:
-                self.txt_b.tag_add("add_line", f"{s}.0", f"{e}.0")
+                self.txt_b.tag_add("add_line", f"{int(s)}.0", f"{int(e)}.0")
         except tk.TclError:
             pass
-        self.map_a = map_a
-        self.map_b = map_b
+        self.map_a = list(view.get("map_a") or [])
+        self.map_b = list(view.get("map_b") or [])
+        self._set_diff_stats(view.get("stats"))
         self.txt_a.yview_moveto(0.0)
         self.txt_b.yview_moveto(0.0)
         self._update_gutter_widths()
         self.after_idle(lambda: (self._draw_diff_gutter("a"), self._draw_diff_gutter("b")))
-
-    def _python_diff_script(self):
-        n1, n2 = len(self.file1_lines), len(self.file2_lines)
-        if n1 * n2 > 4000000:
-            return None
-        try:
-            sm = difflib.SequenceMatcher(None, self.file1_lines, self.file2_lines, autojunk=False)
-            parts = []
-            for tag, i1, i2, j1, j2 in sm.get_opcodes():
-                if tag == "equal":
-                    for i in range(i1, i2):
-                        parts.append("  " + self.file1_lines[i])
-                else:
-                    for i in range(i1, i2):
-                        parts.append("- " + self.file1_lines[i])
-                    for j in range(j1, j2):
-                        parts.append("+ " + self.file2_lines[j])
-            return "\n".join(parts)
-        except Exception:
-            return None
 
     def do_diff(self):
         self.txt_a.delete("1.0", tk.END)
         self.txt_b.delete("1.0", tk.END)
         text_a = "\n".join(self.file1_lines)
         text_b = "\n".join(self.file2_lines)
+        view = None
         try:
-            diff_str = self.core.diff_text(text_a, text_b)
+            view = self.core.diff_view(text_a, text_b)
         except Exception:
-            diff_str = None
-        if diff_str is None:
-            diff_str = self._python_diff_script()
-        if diff_str is None:
+            view = None
+        if not isinstance(view, dict) or "a_text" not in view or "b_text" not in view or \
+                "map_a" not in view or "map_b" not in view or "stats" not in view:
+            self.stats_var.set("Comparison failed")
             ModernMessageBox(self, "Error", "Failed to compare files.", dark=self.dark)
             return
-        self._apply_diff_script(diff_str)
+        self._apply_diff_view(view)
 
 
 class Notepad:
@@ -3197,6 +3165,7 @@ class Notepad:
         except tk.TclError:
             return
         if not self.highlight_caret_line:
+            self._update_pad_cover(text)
             return
         c = DARK if self.dark_on else LIGHT
         try:
@@ -3205,6 +3174,118 @@ class Notepad:
             text.tag_add("caretline", f"{line}.0", f"{line + 1}.0")
         except tk.TclError:
             pass
+        self._update_pad_cover(text)
+
+    def _get_pad_cover(self, txt):
+        cover = getattr(txt, "_pad_cover", None)
+        if cover is not None:
+            return cover
+        try:
+            c = DARK if self.dark_on else LIGHT
+            parent = txt.master
+            cover = tk.Frame(parent, bd=0, highlightthickness=0, bg=c["bg"])
+            cover.bind("<MouseWheel>", lambda e, t=txt: self._pad_cover_wheel(e, t))
+            cover.bind("<Button-4>", lambda e, t=txt: self._pad_cover_wheel_linux(e, t, -1))
+            cover.bind("<Button-5>", lambda e, t=txt: self._pad_cover_wheel_linux(e, t, 1))
+            cover.bind("<Control-MouseWheel>", self._on_wheel_zoom)
+            cover.bind("<Button-3>", lambda e, t=txt, cv=cover: self._pad_cover_context(e, t, cv))
+            cover.bind("<Button-1>", lambda e, t=txt, cv=cover: self._pad_cover_click(e, t, cv))
+            txt._pad_cover = cover
+            return cover
+        except tk.TclError:
+            return None
+
+    def _pad_cover_wheel(self, event, txt):
+        try:
+            delta = int(getattr(event, "delta", 0) or 0)
+            if delta:
+                steps = -int(delta / 120) * 3
+                if steps == 0:
+                    steps = -3 if delta > 0 else 3
+                txt.yview_scroll(steps, "units")
+                if txt is getattr(self, "text", None):
+                    self._update_status()
+                    self._update_caret_line()
+        except Exception:
+            pass
+        return "break"
+
+    def _pad_cover_wheel_linux(self, event, txt, direction):
+        try:
+            txt.yview_scroll(-3 if direction < 0 else 3, "units")
+            if txt is getattr(self, "text", None):
+                self._update_status()
+                self._update_caret_line()
+        except Exception:
+            pass
+        return "break"
+
+    def _pad_cover_click(self, event, txt, cover):
+        try:
+            txt.focus_set()
+            top = int(getattr(cover, "_pad_top", 0))
+            idx = txt.index(f"@{event.x},{top + event.y}")
+            txt.mark_set(tk.INSERT, idx)
+            txt.mark_gravity(tk.INSERT, "right")
+            self._apply_caret_line_to_text(txt)
+            if txt is getattr(self, "text", None):
+                self._update_status()
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _pad_cover_context(self, event, txt, cover):
+        try:
+            txt.focus_set()
+            self._ensure_widget_pane_active(txt)
+            fake = type("E", (), {"x_root": event.x_root, "y_root": event.y_root, "widget": txt})()
+            return self._show_context_menu(fake)
+        except Exception:
+            return "break"
+
+    def _update_pad_cover(self, text=None):
+        if text is not None:
+            targets = [text]
+        else:
+            targets = [tab.get("text") for tab in self._all_tabs() if tab.get("text") is not None]
+        for txt in targets:
+            cover = getattr(txt, "_pad_cover", None)
+            show = False
+            try:
+                ranges = txt.tag_ranges("bottom_pad")
+                spacing = float(txt.tag_cget("bottom_pad", "spacing3") or 0)
+                if ranges and spacing > 0:
+                    dline = txt.dlineinfo("end-1c")
+                    if dline is not None:
+                        lh = self._editor_line_height()
+                        top = int(dline[1]) + lh
+                        height = int(dline[3]) - lh
+                        view_h = int(txt.winfo_height())
+                        max_h = max(0, view_h - top)
+                        if height > max_h:
+                            height = max_h
+                        if height > 0:
+                            if cover is None:
+                                cover = self._get_pad_cover(txt)
+                            if cover is not None:
+                                c = DARK if self.dark_on else LIGHT
+                                cover.configure(bg=c["bg"])
+                                cover._pad_top = top
+                                parent = txt.master
+                                tx = int(txt.winfo_x())
+                                ty = int(txt.winfo_y())
+                                tw = max(1, int(txt.winfo_width()))
+                                cover.place(in_=parent, x=tx, y=ty + top,
+                                            width=tw, height=int(height))
+                                cover.lift()
+                                show = True
+            except (tk.TclError, ValueError):
+                pass
+            if not show and cover is not None:
+                try:
+                    cover.place_forget()
+                except tk.TclError:
+                    pass
 
     def _update_caret_line(self, event=None):
         tabs = self._all_tabs()
@@ -3506,6 +3587,8 @@ class Notepad:
         self.text.tag_remove("word_highlight", "1.0", tk.END)
         self._set_modified(True)
         self._update_line_numbers()
+        if 0 <= idx_tab < len(self.tabs):
+            self._apply_bookmark_tags(self.tabs[idx_tab])
         self._schedule_recount()
         self._trigger_syntax_highlight(dirty_line=cur_line)
         if self.show_whitespace:
@@ -3755,6 +3838,7 @@ class Notepad:
             return [
                 ("New Tab", "Ctrl+N", self.new_file),
                 ("New Window", "Ctrl+Shift+N", self.new_app_window),
+                ("Open Tab in New Window", "", self.open_current_tab_in_new_window),
                 ("Open...", "Ctrl+O", self.open_file),
                 ("Open Recent...", "Ctrl+Shift+O", self.show_recent_files, None, lambda: not self._get_recent_files()),
                 None,
@@ -3884,7 +3968,7 @@ class Notepad:
                 None,
                 ("Preview Markdown", "Ctrl+Shift+P", self.preview_markdown),
                 None,
-                (f"Zoom In  [{self.zoom_percent}%]", "Ctrl++", lambda: self.zoom(10)),
+                ("Zoom In  [{self.zoom_percent}%]", "Ctrl++", lambda: self.zoom(10)),
                 ("Zoom Out", "Ctrl+-", lambda: self.zoom(-10)),
                 ("Reset Zoom (100%)", "Ctrl+0", self.reset_zoom),
             ]
@@ -4449,6 +4533,18 @@ class Notepad:
         self._highlight_code()
         return tab
 
+    def open_current_tab_in_new_window(self, event=None):
+        tab = None
+        try:
+            if self.tabs:
+                idx = self.notebook.index(self.notebook.select())
+                if 0 <= idx < len(self.tabs):
+                    tab = self.tabs[idx]
+        except Exception:
+            tab = None
+        if tab is not None:
+            self._detach_tab_to_new_window(tab)
+        return "break"
     def _detach_tab_to_new_window(self, tab):
         payload = self._capture_tab_payload(tab)
         if payload is None:
@@ -4988,6 +5084,7 @@ class Notepad:
         
         line_numbers = tk.Canvas(frame, width=40, highlightthickness=0, bd=0, bg=c["line_num_bg"])
         line_numbers.bind("<Button-1>", self._on_gutter_click)
+        line_numbers.bind("<Button-3>", self._on_gutter_right_click)
         line_numbers.grid(row=0, column=0, sticky="ns")
         
         text = tk.Text(frame, undo=True, maxundo=-1, wrap="word" if self.wrap_on else "none", 
@@ -5043,6 +5140,7 @@ class Notepad:
             "line_states": [], "fold_starts": {}, "folded_starts": set(),
             "line_states": [], "fold_starts": {}, "folded_starts": set(),
             "folded_marks": [],
+            "bookmarks": [],
         }
         self.tabs.append(tab_data)
         self._bind_text_events(text)
@@ -5090,6 +5188,7 @@ class Notepad:
         self._update_title()
         self._update_status()
         self._update_line_numbers()
+        self._apply_bookmark_tags(tab)
         self._update_caret_line()
         self._sync_scrollbars()
         self._highlight_code()
@@ -5129,7 +5228,7 @@ class Notepad:
         text.bind("<Button-1>", lambda e, t=text: self._ensure_widget_pane_active(t), add="+")
         text.bind("<KeyRelease>", self._update_status)
         text.bind("<ButtonRelease-1>", self._update_status)
-        text.bind("<Configure>", self._update_line_numbers)
+        text.bind("<Configure>", self._on_text_configure)
         text.bind("<Control-MouseWheel>", self._on_wheel_zoom)
         text.bind("<Control-Button-4>", lambda e: self.zoom(10))
         text.bind("<Control-Button-5>", lambda e: self.zoom(-10))
@@ -5439,47 +5538,6 @@ class Notepad:
             self._fn_refresh_id = self.root.after(delay, self._refresh_function_list)
         except tk.TclError:
             self._fn_refresh_id = None
-    def _fallback_scan_symbols(self, content):
-        syms = []
-        try:
-            lang = self.core.get_language_name(getattr(self, "filename", "") or "",
-                                               getattr(self, "_forced_lexer_name", None) or "") or ""
-        except Exception:
-            lang = ""
-        lines = content.splitlines()
-        if lang == "Python":
-            stack = []
-            for i, line in enumerate(lines, 1):
-                stripped = line.lstrip(" \t")
-                if not stripped or stripped.startswith("#"):
-                    continue
-                indent = len(line) - len(stripped)
-                while stack and indent <= stack[-1][0]:
-                    stack.pop()
-                m = re.match(r"^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(", stripped)
-                if m:
-                    syms.append({"name": m.group(1), "kind": "function", "detail": "func",
-                                 "line": i, "depth": len(stack)})
-                    stack.append((indent, "func"))
-                    continue
-                m = re.match(r"^class\s+([A-Za-z_]\w*)", stripped)
-                if m:
-                    syms.append({"name": m.group(1), "kind": "class", "detail": "class",
-                                 "line": i, "depth": len(stack)})
-                    stack.append((indent, "class"))
-            return syms
-        bad = {"if", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "new"}
-        for i, line in enumerate(lines, 1):
-            code = line.split("//", 1)[0]
-            m = re.match(r"^\s*(?:export\s+)?(?:public\s+|private\s+|protected\s+|abstract\s+|final\s+|sealed\s+|static\s+)*(class|struct|union|interface|enum|trait|record|protocol|object)\s+([A-Za-z_]\w*)", code)
-            if m:
-                syms.append({"name": m.group(2), "kind": "class", "detail": m.group(1),
-                             "line": i, "depth": 0})
-            m = re.search(r"([A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:final\s*)?\{", code)
-            if m and m.group(1).split("::")[-1] not in bad:
-                syms.append({"name": m.group(1), "kind": "function", "detail": "func",
-                             "line": i, "depth": 0})
-        return syms
     def _show_function_panel_widgets(self):
         if getattr(self, "fn_splitter", None) is None or getattr(self, "function_panel", None) is None:
             return
@@ -5567,10 +5625,6 @@ class Notepad:
                     getattr(self, "_forced_lexer_name", None) or ""
                 )
             except Exception:
-                symbols = []
-            if symbols is None:
-                symbols = self._fallback_scan_symbols(content)
-            if symbols is None:
                 symbols = []
         self._fn_symbols = list(symbols)
         c = DARK if self.dark_on else LIGHT
@@ -5679,10 +5733,7 @@ class Notepad:
         try:
             txt.mark_set(tk.INSERT, f"{line}.0")
             txt.tag_remove("sel", "1.0", tk.END)
-            txt.see(f"{line}.0")
-            top, _bottom = txt.yview()
-            if top > 0.08:
-                txt.yview_moveto(top - 0.08)
+            self._scroll_text_to_line(txt, line, 2)
             txt.focus_set()
         except tk.TclError:
             return
@@ -5690,6 +5741,18 @@ class Notepad:
         self._update_caret_line()
         self._update_line_numbers()
         self._sync_scrollbars()
+    def _scroll_text_to_line(self, txt, line, context_lines=2):
+        if txt is None:
+            return
+        try:
+            txt.yview(f"{line}.0")
+            if line > context_lines:
+                txt.yview_scroll(-context_lines, "units")
+        except tk.TclError:
+            try:
+                txt.see(f"{line}.0")
+            except tk.TclError:
+                pass
     def toggle_function_panel(self, event=None):
         if not self._language_capabilities().get("function_list", False):
             self._suspend_function_panel()
@@ -5933,6 +5996,12 @@ class Notepad:
             t.configure(bg=c["bg"], fg=c["fg"], insertbackground=c["insert"],
                         selectbackground=c["select_bg"], selectforeground=c["select_fg"])
             t.tag_configure("caretline", background=c["caret_line"])
+            cover = getattr(t, "_pad_cover", None)
+            if cover is not None:
+                try:
+                    cover.configure(bg=c["bg"])
+                except tk.TclError:
+                    pass
             t.tag_configure("search_hit_under", underline=True)
             t.tag_configure("search_hit_current",
                             background=c["search_hit_dark_bg"] if self.dark_on else c["search_hit_bg"],
@@ -6002,6 +6071,10 @@ class Notepad:
             except tk.TclError: pass
             try: self._mc_update_overlays(t)
             except Exception: pass
+            try:
+                self._apply_bookmark_tags(tab)
+            except Exception:
+                pass
         for btn in self.menu_btns.values():
             btn.configure(bg=c["bg"], fg=c["fg"])
         if self.active_menu:
@@ -6386,9 +6459,7 @@ class Notepad:
         t = self._mc_ensure(self.text)
         if t is None:
             return {"ok": 0, "handled": 0}
-        core = getattr(self, "core", None)
-        if core is None:
-            return {"ok": 0, "handled": 0}
+        core = self.core
         try:
             text = t.get("1.0", "end-1c")
         except tk.TclError:
@@ -6761,38 +6832,33 @@ class Notepad:
             return "break"
         return None
 
+    def _expand_folds_for_edit(self):
+        if not getattr(self, "fold_enabled", False):
+            return
+        if self.text.tag_ranges("sel"):
+            self._reveal_folds_for_selection()
+            try:
+                s_line, e_line = self._get_selection_or_cursor_lines()
+                self._expand_folds_for_lines(s_line, e_line, include_start=True)
+            except Exception:
+                pass
+        else:
+            try:
+                cur_line = int(self.text.index(tk.INSERT).split(".")[0])
+            except tk.TclError:
+                cur_line = 1
+            self._expand_folds_for_lines(cur_line, cur_line)
+        self._mc_expand_folds_for_cursors()
+
     def _auto_pair_char(self, event):
         if self._mc_has_extras():
             return self._mc_insert_char(getattr(event, "char", ""))
         if self.read_only_mode: return "break"
         char = event.char
         if char not in PAIR_MAP: return
-        if self.text.tag_ranges("sel"):
-            self._reveal_folds_for_selection()
-        else:
-            try:
-                cur_line = int(self.text.index(tk.INSERT).split(".")[0])
-            except tk.TclError:
-                return
-            self._expand_folds_for_lines(cur_line, cur_line)
-        close_char = PAIR_MAP[char]
-        try:
-            if self.text.tag_ranges("sel"):
-                s = self.text.index("sel.first")
-                e = self.text.index("sel.last")
-                content = self.text.get(s, e)
-                self.text.delete(s, e)
-                self.text.insert(s, char + content + close_char)
-                self.text.tag_add("sel", f"{s}+1c", f"{s}+{1+len(content)}c")
-            else:
-                idx = self.text.index(tk.INSERT)
-                self.text.insert(idx, char)
-                self.text.insert(idx + "+1c", close_char)
-                self.text.mark_set(tk.INSERT, idx + "+1c")
-            self._macro_record_cursor_state()
-            return "break"
-        except tk.TclError:
-            return
+        self._expand_folds_for_edit()
+        self._mc_run("insert", arg=char, see=True)
+        return "break"
     def _auto_pair_backspace(self, event):
         if self._mc_has_extras():
             return self._mc_backspace(event)
@@ -6805,7 +6871,8 @@ class Notepad:
         except tk.TclError:
             return
         if PAIR_MAP.get(left_ch) == right_ch:
-            self.text.delete(left_pos, pos + "+1c")
+            self._expand_folds_for_edit()
+            self._mc_run("backspace", see=True)
             return "break"
     def _insert_tab(self, event=None):
         if self._ac_accept_if_open():
@@ -6813,21 +6880,9 @@ class Notepad:
         if self._mc_has_extras():
             return self._mc_tab(event)
         if self.read_only_mode: return "break"
-        spaces = " " * self.indent_size
-        if self.text.tag_ranges("sel"):
-            self._reveal_folds_for_selection()
-            start_line, end_line = self._get_selection_or_cursor_lines()
-            self._expand_folds_for_lines(start_line, end_line, include_start=True)
-            for ln in range(start_line, end_line + 1):
-                self.text.insert(f"{ln}.0", spaces)
-        else:
-            try:
-                cur_line = int(self.text.index(tk.INSERT).split(".")[0])
-            except tk.TclError:
-                cur_line = 1
-            self._expand_folds_for_lines(cur_line, cur_line)
-            self.text.insert(tk.INSERT, spaces)
-        self._macro_record_cursor_state()
+        self._ac_close()
+        self._expand_folds_for_edit()
+        self._mc_run("tab", see=True)
         return "break"
     def _on_return_dispatch(self, event=None):
         if self._mc_has_extras():
@@ -7036,37 +7091,14 @@ class Notepad:
             return False
     def indent_lines(self, event=None):
         if self.read_only_mode: return "break"
-        self._reveal_folds_for_selection()
-        start_line, end_line = self._get_selection_or_cursor_lines()
-        self._expand_folds_for_lines(start_line, end_line, include_start=True)
-        spaces = " " * self.indent_size
-        for ln in range(start_line, end_line + 1):
-            self.text.insert(f"{ln}.0", spaces)
-        self._macro_record_cursor_state()
+        self._expand_folds_for_edit()
+        self._mc_run("indent", see=True)
         return "break"
     def _remove_tab(self, event=None):
-        if self._mc_has_extras():
-            return self._mc_dedent(event)
         if self.read_only_mode: return "break"
-        self._reveal_folds_for_selection()
-        start_line, end_line = self._get_selection_or_cursor_lines()
-        self._expand_folds_for_lines(start_line, end_line, include_start=True)
-        for ln in range(start_line, end_line + 1):
-            self._dedent_line(ln)
-        self._macro_record_cursor_state()
+        self._expand_folds_for_edit()
+        self._mc_run("dedent", see=True)
         return "break"
-    def _dedent_line(self, ln):
-        line_text = self.text.get(f"{ln}.0", f"{ln}.end")
-        if not line_text: return
-        if line_text.startswith("\t"):
-            self.text.delete(f"{ln}.0", f"{ln}.1")
-            return
-        count = 0
-        for ch in line_text:
-            if ch == " " and count < self.indent_size: count += 1
-            else: break
-        if count > 0:
-            self.text.delete(f"{ln}.0", f"{ln}.{count}")
     def _guard_edit(self, virtual_event):
         def handler(event=None):
             if virtual_event == "<<Copy>>":
@@ -7121,6 +7153,8 @@ class Notepad:
             "<Control-0>": self.reset_zoom,
             "<Control-KP_0>": self.reset_zoom,
             "<F5>": self.insert_datetime,
+            "<F2>": lambda e=None: self._goto_relative_bookmark(1, e),
+            "<Shift-F2>": lambda e=None: self._goto_relative_bookmark(-1, e),
             "<Control-t>": self.toggle_topmost,
             "<Control-b>": self.compile_cpp_file,
             "<Control-r>": self.run_compiled_program,
@@ -7501,6 +7535,8 @@ class Notepad:
             pane_tabs = tabs if tabs is not None else self.tabs
             read_only = bool(tab.get("read_only", False))
             modified_lines = tab.get("modified_lines", set())
+        self._update_bottom_padding(txt)
+        self._update_pad_cover(txt)
         if not self.show_linenumber or read_only:
             ln.delete("all")
             return
@@ -7523,6 +7559,7 @@ class Notepad:
             end_line = total_lines
 
         font_obj = tkfont.Font(family=self.font_family, size=self.font_size)
+        line_height = max(1, font_obj.metrics("linespace"))
         line_text_width = font_obj.measure(str(total_lines))
         req_width = max(44, fold_area + line_text_width + 12)
         if int(ln.cget("width")) != req_width:
@@ -7538,6 +7575,11 @@ class Notepad:
             tab = pane_tabs[idx] if 0 <= idx < len(pane_tabs) else {}
         fold_starts = tab.get("fold_starts", {})
         folded_starts = tab.get("folded_starts", set())
+        try:
+            bookmark_lines = {line for line, _m in self._bookmark_entries(tab)} if tab else set()
+        except Exception:
+            bookmark_lines = set()
+        bookmark_color = c.get("bookmark_bar", c["modified_bar"])
 
         ln.delete("all")
         for linenum in range(start_line, end_line + 1):
@@ -7556,7 +7598,8 @@ class Notepad:
             dline = txt.dlineinfo(i)
             if dline is None:
                 continue
-            y, height = dline[1], dline[3]
+            y = dline[1]
+            height = line_height
             if self.fold_enabled and linenum in fold_starts:
                 sym = "+" if linenum in folded_starts else "-"
                 ln.create_text(
@@ -7565,10 +7608,17 @@ class Notepad:
                     font=(self.font_family, self.font_size, "bold")
                 )
             line_number_x = req_width - 8
+            is_bookmark = linenum in bookmark_lines
+            if is_bookmark:
+                ln.create_line(
+                    1, y + 2, 1, y + height - 2,
+                    fill=bookmark_color, width=3
+                )
             ln.create_text(
                 line_number_x, y + height // 2,
                 anchor="e", text=str(linenum),
-                fill=c["line_num_fg"], font=(self.font_family, self.font_size)
+                fill=bookmark_color if is_bookmark else c["line_num_fg"],
+                font=(self.font_family, self.font_size)
             )
             if self.show_modified_markers and linenum in modified_lines:
                 ln.create_line(
@@ -7584,6 +7634,97 @@ class Notepad:
             req_width - 1, 0, req_width - 1, ln.winfo_height(),
             fill=c["border"], width=1
         )
+    def _on_text_configure(self, event=None):
+        txt = getattr(event, "widget", None) if event is not None else None
+        if txt is not None:
+            self._update_bottom_padding(txt)
+        self._update_line_numbers(event)
+        if txt is not None:
+            self._update_pad_cover(txt)
+
+    def _editor_line_height(self):
+        key = (self.font_family, int(self.font_size))
+        cache = getattr(self, "_line_height_cache", None)
+        if cache is None:
+            cache = {}
+            self._line_height_cache = cache
+        line_h = cache.get(key)
+        if line_h is None:
+            try:
+                line_h = max(1, int(tkfont.Font(family=key[0], size=key[1]).metrics("linespace")))
+            except Exception:
+                line_h = 19
+            cache[key] = line_h
+        return line_h
+
+    def _compute_bottom_pad(self, txt):
+        try:
+            view_h = int(txt.winfo_height())
+        except Exception:
+            return 0
+        if view_h <= 1:
+            return 0
+        metric_key = (view_h, self.font_family, int(self.font_size))
+        cached = getattr(txt, "_bottom_pad_metric", None)
+        if cached is not None and cached[0] == metric_key:
+            return cached[1]
+        try:
+            line_h = self._editor_line_height()
+            pady = int(txt.cget("pady"))
+            border = int(txt.cget("borderwidth")) + int(txt.cget("highlightthickness"))
+        except Exception:
+            return 0
+        margin = pady + border
+        effective_view = max(1, view_h - 2 * margin)
+        desired = view_h / 2.0 - margin - line_h / 2.0
+        mod = effective_view % line_h
+        k = round((desired - mod) / line_h)
+        extra = max(0, int(k * line_h + mod))
+        try:
+            txt._bottom_pad_metric = (metric_key, extra)
+        except Exception:
+            pass
+        return extra
+
+    def _update_bottom_padding(self, text=None):
+        targets = []
+        if text is not None:
+            targets = [text]
+        else:
+            for tab in self._all_tabs():
+                t = tab.get("text")
+                if t is not None:
+                    targets.append(t)
+        for txt in targets:
+            if getattr(txt, "_pad_updating", False):
+                continue
+            try:
+                txt._pad_updating = True
+                extra = self._compute_bottom_pad(txt)
+                start_idx = txt.index("end-1c linestart")
+                end_idx = txt.index("end")
+                try:
+                    cur_spacing = str(txt.tag_cget("bottom_pad", "spacing3"))
+                except tk.TclError:
+                    cur_spacing = ""
+                ranges = [str(x) for x in txt.tag_ranges("bottom_pad")]
+                if (extra <= 0 and not ranges):
+                    continue
+                if (extra > 0 and ranges == [start_idx, end_idx] and
+                        cur_spacing in (str(extra), str(float(extra)))):
+                    continue
+                txt.tag_configure("bottom_pad", spacing3=extra)
+                txt.tag_remove("bottom_pad", "1.0", tk.END)
+                if extra > 0:
+                    txt.tag_add("bottom_pad", start_idx, end_idx)
+            except tk.TclError:
+                pass
+            finally:
+                try:
+                    txt._pad_updating = False
+                except Exception:
+                    pass
+
     def _on_yscroll(self, first, last):
         self.vbar.set(first, last)
         self._update_line_numbers()
@@ -8007,12 +8148,25 @@ class Notepad:
         if not res or res[0] is None:
             raise OSError(f"Failed to read file with native core: {path}")
         return res
-    def show_goto_line(self, event=None):
+    def show_goto_line(self, event=None, focus_bookmark=False):
         if self._mc_has_extras():
             self._mc_clear()
         max_line = int(self.text.index("end-1c").split(".")[0])
-        dlg = GoToLineDialog(self.root, max_line, dark=self.dark_on)
-        if dlg.result:
+        tab = None
+        try:
+            if self.tabs:
+                idx = self.notebook.index(self.notebook.select())
+                if 0 <= idx < len(self.tabs):
+                    tab = self.tabs[idx]
+        except Exception:
+            tab = None
+        bookmark_count = len(self._bookmark_entries(tab)) if tab else 0
+        dlg = GoToLineDialog(self.root, max_line, dark=self.dark_on,
+                             bookmark_count=bookmark_count,
+                             initial_focus="bookmark" if focus_bookmark else "line")
+        if dlg.result is not None:
+            if getattr(dlg, "result_kind", "line") == "bookmark":
+                return self._goto_bookmark(dlg.result)
             self.text.mark_set(tk.INSERT, f"{dlg.result}.0")
             self.text.see(tk.INSERT)
             self._update_status()
@@ -8096,6 +8250,12 @@ class Notepad:
         tab_data["line_states"] = []
         tab_data["fold_starts"] = {}
         tab_data["folded_starts"].clear()
+        for mark_name in list(tab_data.get("bookmarks", [])):
+            try:
+                tab_data["text"].mark_unset(mark_name)
+            except tk.TclError:
+                pass
+        tab_data["bookmarks"] = []
         pane = self._pane_for_tab(tab_data) or getattr(self, "_active_pane", None)
         if pane is not None:
             try:
@@ -8752,22 +8912,20 @@ class Notepad:
         self._update_status()
         self._update_caret_line()
     def preview_markdown(self, event=None):
-        mistune = get_mistune()
-        if mistune is None:
-            ModernMessageBox(self.root, "Preview Error", "mistune is not installed.\nRun: pip install mistune", dark=self.dark_on)
-            return "break"
         content = self.text.get("1.0", "end-1c")
         if not content.strip(): return "break"
         try:
-            md = mistune.create_markdown(plugins=['strikethrough', 'table', 'task_lists'], escape=False)
-            html_body = md(content)
+            html_body = self.core.markdown_to_html(content)
         except Exception as e:
             ModernMessageBox(self.root, "Preview Error", f"Render failed:\n{e}", dark=self.dark_on)
             return "break"
+        if html_body is None:
+            ModernMessageBox(self.root, "Preview Error", "Markdown rendering failed.", dark=self.dark_on)
+            return "break"
         if self.dark_on:
-            css = "body{background:#1e1e1e;color:#d4d4d4;font-family:Segoe UI,Consolas;padding:24px;}h1,h2,h3,h4{color:#fff;}pre{background:#2d2d2d;padding:12px;border-radius:6px;overflow:auto;}code{background:#2d2d2d;}table{border-collapse:collapse;}th,td{border:1px solid #444;padding:6px 10px;}a{color:#5899e2;}blockquote{border-left:4px solid #555;padding-left:12px;color:#aaa;}"
+            css = "body{background:#1e1e1e;color:#d4d4d4;font-family:Segoe UI,Consolas;padding:24px;}h1,h2,h3,h4{color:#fff;}pre{background:#2d2d2d;padding:12px;border-radius:6px;overflow:auto;}code{background:#2d2d2d;}table{border-collapse:collapse;}th,td{border:1px solid #444;padding:6px 10px;}a{color:#5899e2;}blockquote{border-left:4px solid #555;padding-left:12px;color:#aaa;}img{max-width:100%;}.task-list-item{list-style:none;}"
         else:
-            css = "body{background:#fff;color:#222;font-family:Segoe UI,Consolas;padding:24px;}h1,h2,h3,h4{color:#000;}pre{background:#f3f3f3;padding:12px;border-radius:6px;overflow:auto;}code{background:#f3f3f3;}table{border-collapse:collapse;}th,td{border:1px solid #ccc;padding:6px 10px;}a{color:#0066cc;}blockquote{border-left:4px solid #ccc;padding-left:12px;color:#666;}"
+            css = "body{background:#fff;color:#222;font-family:Segoe UI,Consolas;padding:24px;}h1,h2,h3,h4{color:#000;}pre{background:#f3f3f3;padding:12px;border-radius:6px;overflow:auto;}code{background:#f3f3f3;}table{border-collapse:collapse;}th,td{border:1px solid #ccc;padding:6px 10px;}a{color:#0066cc;}blockquote{border-left:4px solid #ccc;padding-left:12px;color:#666;}img{max-width:100%;}.task-list-item{list-style:none;}"
         theme = DARK if self.dark_on else LIGHT
         sb_track = theme.get("bg") or ("#1e1e1e" if self.dark_on else "#ffffff")
         sb_thumb = theme.get("border") or ("#3c3c3c" if self.dark_on else "#e0e0e0")
@@ -9364,6 +9522,205 @@ class Notepad:
         self._apply_fold_tags(tab)
         self._update_line_numbers()
         self._update_status()
+    def _tab_for_widget(self, widget):
+        if widget is None:
+            return None
+        for tab in self._all_tabs():
+            if tab.get("text") is widget or tab.get("line_numbers") is widget:
+                return tab
+        return None
+    def _bookmark_entries(self, tab):
+        if not tab:
+            return []
+        txt = tab.get("text")
+        if txt is None:
+            return []
+        marks = list(tab.get("bookmarks", []))
+        try:
+            existing = set(txt.mark_names())
+        except tk.TclError:
+            return []
+        valid = []
+        entries = []
+        for mark_name in marks:
+            if mark_name not in existing:
+                continue
+            valid.append(mark_name)
+            try:
+                line = int(txt.index(mark_name).split(".")[0])
+            except (tk.TclError, ValueError):
+                continue
+            entries.append((line, mark_name))
+        if len(valid) != len(marks):
+            tab["bookmarks"] = valid
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return entries
+    def _apply_bookmark_tags(self, tab):
+        if not tab:
+            return
+        txt = tab.get("text")
+        if txt is None:
+            return
+        try:
+            txt.tag_remove("bookmark_line", "1.0", tk.END)
+        except tk.TclError:
+            return
+        entries = self._bookmark_entries(tab)
+        if not entries:
+            return
+        c = DARK if self.dark_on else LIGHT
+        try:
+            txt.tag_configure("bookmark_line", background=c.get("bookmark_bg", "#fff3c4"))
+            for line, _mark in entries:
+                try:
+                    txt.tag_add("bookmark_line", f"{line}.0", f"{line + 1}.0")
+                except tk.TclError:
+                    pass
+            if "caretline" not in txt.tag_names():
+                txt.tag_configure("caretline", background=c["caret_line"])
+            try:
+                txt.tag_raise("bookmark_line", "caretline")
+            except tk.TclError:
+                pass
+        except tk.TclError:
+            pass
+    def _refresh_tab_gutter(self, tab):
+        if not tab:
+            return
+        pane = self._pane_for_tab(tab)
+        if pane is None:
+            return
+        try:
+            self._update_line_numbers(tab=tab, notebook=pane.get("notebook"), tabs=pane.get("tabs", []))
+        except Exception:
+            pass
+    def _toggle_bookmark_at_line(self, tab, line):
+        if not tab or line < 1:
+            return
+        txt = tab.get("text")
+        if txt is None:
+            return
+        marks = list(tab.get("bookmarks", []))
+        try:
+            existing = set(txt.mark_names())
+        except tk.TclError:
+            return
+        on_line = []
+        keep = []
+        for mark_name in marks:
+            if mark_name not in existing:
+                continue
+            try:
+                mark_line = int(txt.index(mark_name).split(".")[0])
+            except (tk.TclError, ValueError):
+                continue
+            if mark_line == line:
+                on_line.append(mark_name)
+            else:
+                keep.append(mark_name)
+        if on_line:
+            for mark_name in on_line:
+                try:
+                    txt.mark_unset(mark_name)
+                except tk.TclError:
+                    pass
+        else:
+            self._bookmark_seq = getattr(self, "_bookmark_seq", 0) + 1
+            mark_name = f"bookmark_mark_{self._bookmark_seq}"
+            while mark_name in existing:
+                self._bookmark_seq += 1
+                mark_name = f"bookmark_mark_{self._bookmark_seq}"
+            try:
+                txt.mark_set(mark_name, f"{line}.0")
+                txt.mark_gravity(mark_name, "left")
+                keep.append(mark_name)
+            except tk.TclError:
+                pass
+        tab["bookmarks"] = keep
+        self._apply_bookmark_tags(tab)
+        self._refresh_tab_gutter(tab)
+    def _on_gutter_right_click(self, event):
+        self._ensure_widget_pane_active(event.widget)
+        tab = self._tab_for_widget(event.widget)
+        if tab is None or tab.get("line_numbers") is not event.widget or tab.get("text") is None:
+            return "break"
+        txt = tab["text"]
+        try:
+            line = int(txt.index(f"@0,{event.y}").split(".")[0])
+            max_line = int(txt.index("end-1c").split(".")[0])
+        except tk.TclError:
+            return "break"
+        line = max(1, min(line, max_line))
+        if line == max_line:
+            try:
+                dline = txt.dlineinfo("end-1c")
+                if dline is not None and event.y >= int(dline[1]) + self._editor_line_height():
+                    return "break"
+            except tk.TclError:
+                pass
+        self._toggle_bookmark_at_line(tab, line)
+        return "break"
+    def _goto_bookmark(self, index, event=None):
+        tab = None
+        try:
+            if self.tabs:
+                idx = self.notebook.index(self.notebook.select())
+                if 0 <= idx < len(self.tabs):
+                    tab = self.tabs[idx]
+        except Exception:
+            tab = None
+        entries = self._bookmark_entries(tab)
+        if not (0 <= index < len(entries)):
+            return "break"
+        line = entries[index][0]
+        txt = tab.get("text")
+        if txt is None:
+            return "break"
+        if self._mc_has_extras(txt):
+            self._mc_clear(txt, refresh_status=False)
+        if self.fold_enabled:
+            fold_starts = tab.get("fold_starts", {})
+            expanded = False
+            for sline in list(tab.get("folded_starts", set())):
+                eline = fold_starts.get(sline)
+                if eline is not None and sline < line <= eline:
+                    self._expand_fold_at_line(tab, sline)
+                    expanded = True
+            if expanded:
+                self._apply_fold_tags(tab)
+        try:
+            txt.mark_set(tk.INSERT, f"{line}.0")
+            txt.tag_remove("sel", "1.0", tk.END)
+            self._scroll_text_to_line(txt, line, 2)
+            txt.focus_set()
+        except tk.TclError:
+            return "break"
+        self._update_status()
+        self._update_caret_line()
+        self._update_line_numbers()
+        self._sync_scrollbars()
+        return "break"
+    def _goto_relative_bookmark(self, direction, event=None):
+        tab = None
+        try:
+            if self.tabs:
+                idx = self.notebook.index(self.notebook.select())
+                if 0 <= idx < len(self.tabs):
+                    tab = self.tabs[idx]
+        except Exception:
+            tab = None
+        entries = self._bookmark_entries(tab)
+        if not entries:
+            return "break"
+        try:
+            cur_line = int(self.text.index(tk.INSERT).split(".")[0])
+        except tk.TclError:
+            cur_line = 1
+        if direction > 0:
+            target = next((i for i, (ln, _m) in enumerate(entries) if ln > cur_line), 0)
+        else:
+            target = next((i for i in range(len(entries) - 1, -1, -1) if entries[i][0] < cur_line), len(entries) - 1)
+        return self._goto_bookmark(target)
     def _on_gutter_click(self, event):
         if self.read_only_mode or not self.tabs or not self.fold_enabled:
             return "break"
@@ -9511,30 +9868,11 @@ class Notepad:
         if (not self.auto_indent or self.read_only_mode or
                 not detect_cpp(self.filename)):
             return None
-        if self.text.tag_ranges("sel"):
-            self._reveal_folds_for_selection()
-            self.text.delete("sel.first", "sel.last")
-        try:
-            cur_line = int(self.text.index(tk.INSERT).split(".")[0])
-        except tk.TclError:
-            return None
-        self._expand_folds_for_lines(cur_line, cur_line, include_start=True)
-        line_idx = self.text.index(tk.INSERT).split(".")[0]
-        line_text = self.text.get(f"{line_idx}.0", f"{line_idx}.end")
-        indent_str = ""
-        if self.core is not None:
-            indent_str = self.core.get_indent(line_text, self.indent_size)
-        else:
-            for ch in line_text:
-                if ch in (" ", "\t"): indent_str += ch
-                else: break
-            stripped_line = line_text.strip()
-            if stripped_line.startswith("}"):
-                if len(indent_str) >= self.indent_size: indent_str = indent_str[:-self.indent_size]
-            if line_text.rstrip().endswith("{"): indent_str += " " * self.indent_size
-        self.text.insert(tk.INSERT, "\n" + indent_str)
-        self._macro_record_cursor_state()
-        return "break"
+        self._expand_folds_for_edit()
+        res = self._mc_run("enter", see=True)
+        if res and res.get("ok") and res.get("handled"):
+            return "break"
+        return None
     def new_app_window(self, event=None):
         if hasattr(self.root.master, "_new_editor"): self.root.master._new_editor()
     def export_html(self, event=None):
@@ -9553,7 +9891,6 @@ class Notepad:
         if not path:
             return "break"
         try:
-            import html as _html
             c = DARK if self.dark_on else LIGHT
             forced = self._forced_lexer_name or ""
             if forced.lower() in ("auto", "auto (by file extension)", "text_only"):
@@ -9562,11 +9899,9 @@ class Notepad:
             for tid in range(27):
                 tag_name = TAG_BY_ID.get(tid)
                 colors.append(c.get(tag_name) if tag_name else None)
-            body = ""
-            if self.core and hasattr(self.core, "export_html_body"):
-                body = self.core.export_html_body(content, self.filename or "", forced, colors)
+            body = self.core.export_html_body(content, self.filename or "", forced, colors)
             if not body:
-                body = _html.escape(content)
+                raise RuntimeError("Native HTML export failed")
             full_html = (
                 "<!DOCTYPE html><html><head><meta charset='utf-8'>"
                 f"<style>body{{background:{c['bg']};color:{c['fg']};"
@@ -9587,7 +9922,7 @@ class Notepad:
                 line_text = self.text.get(f"{ln}.0", f"{ln}.end")
             except tk.TclError:
                 continue
-            new_line = self.core.remove_line_numbers(line_text) if self.core is not None else line_text
+            new_line = self.core.remove_line_numbers(line_text)
             if new_line != line_text:
                 self.text.delete(f"{ln}.0", f"{ln}.end")
                 if new_line:

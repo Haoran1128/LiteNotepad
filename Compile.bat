@@ -18,7 +18,6 @@ if not exist "%PY%" set "PY=python"
 --windowed ^
 --name="Notepad" ^
 --hidden-import="webview" ^
---hidden-import="mistune" ^
 --add-data "Icon.ico;." ^
 --add-binary "notepad_core.dll;." ^
 -i Icon.ico ^
