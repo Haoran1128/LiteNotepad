@@ -43,16 +43,42 @@ class NotepadCore:
             P(NpLexerState), I,
             P(NpLexerState), P(I), P(I)
         ]
+        lib.np_highlight_session_create.restype = ctypes.c_void_p
+        lib.np_highlight_session_create.argtypes = [C, C]
+        lib.np_highlight_session_feed.restype = P(I)
+        lib.np_highlight_session_feed.argtypes = [ctypes.c_void_p, C, I, P(I)]
+        lib.np_highlight_session_states.restype = P(NpLexerState)
+        lib.np_highlight_session_states.argtypes = [ctypes.c_void_p, P(I)]
+        lib.np_highlight_session_folds.restype = P(I)
+        lib.np_highlight_session_folds.argtypes = [ctypes.c_void_p, P(I)]
+        lib.np_highlight_session_destroy.restype = None
+        lib.np_highlight_session_destroy.argtypes = [ctypes.c_void_p]
+        lib.np_map_syntax_ranges.restype = P(I)
+        lib.np_map_syntax_ranges.argtypes = [C, P(I), I, I, P(I)]
         lib.np_get_language_name.restype = C
         lib.np_get_language_name.argtypes = [C, C]
         lib.np_language_capabilities.restype = ctypes.c_int
         lib.np_language_capabilities.argtypes = [C, C]
+        lib.np_udl_clear.restype = None
+        lib.np_udl_clear.argtypes = []
+        lib.np_udl_register.restype = I
+        lib.np_udl_register.argtypes = [C]
         lib.np_find_all.restype = P(I)
         lib.np_find_all.argtypes = [C, C, I, I, P(I)]
         lib.np_replace_all.restype = P(ctypes.c_char)
         lib.np_replace_all.argtypes = [C, C, C, I, I, P(I), P(I)]
         lib.np_find_in_files.restype = P(ctypes.c_char)
         lib.np_find_in_files.argtypes = [C, C, I, I, C, I, I, P(I), P(I), P(I), P(I)]
+        lib.np_folder_list.restype = P(ctypes.c_char)
+        lib.np_folder_list.argtypes = [C, C, P(I)]
+        lib.np_folder_search.restype = P(ctypes.c_char)
+        lib.np_folder_search.argtypes = [C, C, C, I, P(I), P(I)]
+        lib.np_fs_create.restype = I
+        lib.np_fs_create.argtypes = [C, I]
+        lib.np_fs_rename.restype = I
+        lib.np_fs_rename.argtypes = [C, C]
+        lib.np_fs_delete_recycle.restype = I
+        lib.np_fs_delete_recycle.argtypes = [C]
         lib.np_line_op.restype = P(ctypes.c_char)
         lib.np_line_op.argtypes = [C, I, I, P(I), P(I)]
         lib.np_export_html_body.restype = P(ctypes.c_char)
@@ -73,6 +99,28 @@ class NotepadCore:
         lib.np_word_highlight.argtypes = [C, C, I, I, P(I)]
         lib.np_scan_whitespace.restype = P(I)
         lib.np_scan_whitespace.argtypes = [C, P(I)]
+        lib.np_auto_session_create.restype = ctypes.c_void_p
+        lib.np_auto_session_create.argtypes = [C, C, C]
+        lib.np_auto_session_feed.restype = None
+        lib.np_auto_session_feed.argtypes = [ctypes.c_void_p, C]
+        lib.np_auto_session_finish.restype = ctypes.c_void_p
+        lib.np_auto_session_finish.argtypes = [ctypes.c_void_p, I, P(I)]
+        lib.np_auto_session_destroy.restype = None
+        lib.np_auto_session_destroy.argtypes = [ctypes.c_void_p]
+        lib.np_scan_whitespace_mapped.restype = P(I)
+        lib.np_scan_whitespace_mapped.argtypes = [C, I, I, P(I)]
+        lib.np_word_session_create.restype = ctypes.c_void_p
+        lib.np_word_session_create.argtypes = [C]
+        lib.np_word_session_feed.restype = P(I)
+        lib.np_word_session_feed.argtypes = [ctypes.c_void_p, C, I, P(I)]
+        lib.np_word_session_destroy.restype = None
+        lib.np_word_session_destroy.argtypes = [ctypes.c_void_p]
+        lib.np_bracket_session_create.restype = ctypes.c_void_p
+        lib.np_bracket_session_create.argtypes = [C, C, I]
+        lib.np_bracket_session_feed.restype = P(I)
+        lib.np_bracket_session_feed.argtypes = [ctypes.c_void_p, C, I, I, P(I)]
+        lib.np_bracket_session_destroy.restype = None
+        lib.np_bracket_session_destroy.argtypes = [ctypes.c_void_p]
         lib.np_compute_folds.restype = P(I)
         lib.np_compute_folds.argtypes = [C, C, P(I), I, P(I), I, I, I, I, I, I, I, I, P(I), P(I)]
         lib.np_free.restype = None
@@ -93,6 +141,49 @@ class NotepadCore:
         lib.np_get_indent.argtypes = [C, I, P(I)]
         lib.np_scan_symbols.restype = P(ctypes.c_char)
         lib.np_scan_symbols.argtypes = [C, C, C, P(I)]
+        I64 = ctypes.c_int64
+        lib.np_bin_create.restype = ctypes.c_void_p
+        lib.np_bin_create.argtypes = []
+        lib.np_bin_destroy.restype = None
+        lib.np_bin_destroy.argtypes = [ctypes.c_void_p]
+        lib.np_bin_load.restype = I
+        lib.np_bin_load.argtypes = [ctypes.c_void_p, C]
+        lib.np_bin_save.restype = I
+        lib.np_bin_save.argtypes = [ctypes.c_void_p, C]
+        lib.np_bin_size.restype = I64
+        lib.np_bin_size.argtypes = [ctypes.c_void_p]
+        lib.np_bin_get_byte.restype = I
+        lib.np_bin_get_byte.argtypes = [ctypes.c_void_p, I64]
+        lib.np_bin_get_data.restype = P(ctypes.c_char)
+        lib.np_bin_get_data.argtypes = [ctypes.c_void_p, P(I)]
+        lib.np_bin_set_byte.restype = I
+        lib.np_bin_set_byte.argtypes = [ctypes.c_void_p, I64, I]
+        lib.np_bin_set_cursor.restype = None
+        lib.np_bin_set_cursor.argtypes = [ctypes.c_void_p, I64, I, I]
+        lib.np_bin_get_state.restype = None
+        lib.np_bin_get_state.argtypes = [
+            ctypes.c_void_p, P(I64), P(I64), P(I), P(I), P(I), P(I), P(I)
+        ]
+        lib.np_bin_input_hex.restype = I
+        lib.np_bin_input_hex.argtypes = [ctypes.c_void_p, I]
+        lib.np_bin_input_ascii.restype = I
+        lib.np_bin_input_ascii.argtypes = [ctypes.c_void_p, I]
+        lib.np_bin_insert_byte.restype = I
+        lib.np_bin_insert_byte.argtypes = [ctypes.c_void_p]
+        lib.np_bin_delete_byte.restype = I
+        lib.np_bin_delete_byte.argtypes = [ctypes.c_void_p]
+        lib.np_bin_undo.restype = I
+        lib.np_bin_undo.argtypes = [ctypes.c_void_p]
+        lib.np_bin_redo.restype = I
+        lib.np_bin_redo.argtypes = [ctypes.c_void_p]
+        lib.np_bin_render_rows.restype = P(ctypes.c_char)
+        lib.np_bin_render_rows.argtypes = [ctypes.c_void_p, I, I, I, P(I)]
+        lib.np_bin_find_all.restype = P(ctypes.c_char)
+        lib.np_bin_find_all.argtypes = [ctypes.c_void_p, C, I, I, I, P(I)]
+        lib.np_bin_replace_all.restype = I
+        lib.np_bin_replace_all.argtypes = [ctypes.c_void_p, C, I, C, I, I, I, P(I)]
+        lib.np_is_binary_file.restype = I
+        lib.np_is_binary_file.argtypes = [C]
         self.lib = lib
         lib.np_macro_create.restype = ctypes.c_void_p
         lib.np_macro_create.argtypes = []
@@ -190,6 +281,94 @@ class NotepadCore:
             return ranges, end_state, new_states
         except Exception:
             return [], start_state, []
+    def highlight_session_create(self, filename="", forced_lang=""):
+        try:
+            handle = self.lib.np_highlight_session_create(
+                (filename or "").encode("utf-8"),
+                (forced_lang or "").encode("utf-8")
+            )
+            return handle or None
+        except Exception:
+            return None
+    def highlight_session_feed(self, handle, text, chunk_lines):
+        if not handle:
+            return []
+        try:
+            cnt = ctypes.c_int(0)
+            arr = self.lib.np_highlight_session_feed(
+                handle, (text or "").encode("utf-8"),
+                max(1, int(chunk_lines)), ctypes.byref(cnt)
+            )
+            if not arr:
+                return []
+            n = cnt.value
+            out = [(arr[i], arr[i + 1], arr[i + 2], arr[i + 3], arr[i + 4])
+                   for i in range(0, n, 5)]
+            self.lib.np_free(arr)
+            return out
+        except Exception:
+            return []
+    def highlight_session_states(self, handle):
+        if not handle:
+            return []
+        try:
+            cnt = ctypes.c_int(0)
+            ptr = self.lib.np_highlight_session_states(handle, ctypes.byref(cnt))
+            if not ptr:
+                return []
+            n = cnt.value
+            if n <= 0:
+                return []
+            raw = ctypes.string_at(ptr, n * ctypes.sizeof(NpLexerState))
+            arr = (NpLexerState * n).from_buffer_copy(raw)
+            return [arr[i] for i in range(n)]
+        except Exception:
+            return []
+    def highlight_session_folds(self, handle):
+        if not handle:
+            return {}
+        try:
+            cnt = ctypes.c_int(0)
+            ptr = self.lib.np_highlight_session_folds(handle, ctypes.byref(cnt))
+            if not ptr:
+                return {}
+            n = cnt.value
+            return {ptr[i]: ptr[i + 1] for i in range(0, n, 2)}
+        except Exception:
+            return {}
+    def highlight_session_destroy(self, handle):
+        if not handle:
+            return
+        try:
+            self.lib.np_highlight_session_destroy(handle)
+        except Exception:
+            pass
+    def map_syntax_ranges(self, text, ranges, start_line=1):
+        rlist = list(ranges or [])
+        if not text or not rlist:
+            return []
+        try:
+            arr = (ctypes.c_int * (len(rlist) * 4))()
+            for i, item in enumerate(rlist):
+                cs, ce, tid = item[0], item[1], item[2]
+                arr[i * 4] = int(cs)
+                arr[i * 4 + 1] = int(ce)
+                arr[i * 4 + 2] = int(tid)
+                arr[i * 4 + 3] = int(item[3]) if len(item) > 3 else 0
+            cnt = ctypes.c_int(0)
+            ptr = self.lib.np_map_syntax_ranges(
+                (text or "").encode("utf-8"), arr, len(rlist),
+                int(start_line), ctypes.byref(cnt)
+            )
+            if not ptr:
+                return []
+            n = cnt.value
+            out = [(ptr[i], ptr[i + 1], ptr[i + 2], ptr[i + 3], ptr[i + 4])
+                   for i in range(0, n, 5)]
+            self.lib.np_free(ptr)
+            return out
+        except Exception:
+            return []
     def get_language_name(self, filename="", forced_lang=""):
         try:
             res = self.lib.np_get_language_name(
@@ -211,6 +390,25 @@ class NotepadCore:
             "function_list": bool(mask & 2),
             "autocomplete": bool(mask & 4),
         }
+    def udl_clear(self):
+        try:
+            self.lib.np_udl_clear()
+        except Exception:
+            pass
+    def udl_register(self, definition):
+        try:
+            raw = json.dumps(definition or {}, ensure_ascii=False)
+            return int(self.lib.np_udl_register(raw.encode("utf-8")))
+        except Exception:
+            return 0
+    def udl_register_all(self, definitions):
+        self.udl_clear()
+        ids = []
+        for definition in definitions or []:
+            uid = self.udl_register(definition)
+            if uid:
+                ids.append(uid)
+        return ids
     def cpp_highlight(self, text):
         return self.syntax_highlight(text, "file.cpp", "cpp")
     def find_all(self, text, pattern, use_regex=False, match_case=False):
@@ -264,6 +462,63 @@ class NotepadCore:
         except Exception:
             matches = []
         return matches, scanned.value, matched.value, bool(truncated.value)
+    def folder_list(self, folder, hidden_dirs=""):
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_folder_list(
+            str(folder or "").encode("utf-8"),
+            str(hidden_dirs or "").encode("utf-8"),
+            ctypes.byref(n)
+        )
+        if not ptr:
+            return {"ok": False, "entries": []}
+        raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+        if not isinstance(data, dict):
+            return {"ok": False, "entries": []}
+        if not isinstance(data.get("entries"), list):
+            data["entries"] = []
+        return data
+    def folder_search(self, folder, query, hidden_dirs="", limit=500):
+        truncated = ctypes.c_int(0)
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_folder_search(
+            str(folder or "").encode("utf-8"),
+            str(query or "").encode("utf-8"),
+            str(hidden_dirs or "").encode("utf-8"),
+            int(limit),
+            ctypes.byref(truncated),
+            ctypes.byref(n)
+        )
+        if not ptr:
+            return {"ok": False, "matches": [], "truncated": False}
+        raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+        self.lib.np_free(ptr)
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = None
+        if not isinstance(data, dict):
+            data = {"ok": False, "matches": [], "truncated": False}
+        if not isinstance(data.get("matches"), list):
+            data["matches"] = []
+        data["truncated"] = bool(truncated.value) or bool(data.get("truncated"))
+        return data
+    def fs_create(self, path, is_dir=False):
+        return int(self.lib.np_fs_create(
+            str(path or "").encode("utf-8"),
+            1 if is_dir else 0
+        ))
+    def fs_rename(self, old_path, new_path):
+        return int(self.lib.np_fs_rename(
+            str(old_path or "").encode("utf-8"),
+            str(new_path or "").encode("utf-8")
+        ))
+    def fs_delete_recycle(self, path):
+        return int(self.lib.np_fs_delete_recycle(str(path or "").encode("utf-8")))
     def line_op(self, text, line, op):
         if text is None:
             return None, line
@@ -409,6 +664,125 @@ class NotepadCore:
         out = [(arr[i], arr[i + 1], arr[i + 2]) for i in range(0, n, 3)]
         self.lib.np_free(arr)
         return out
+    def scan_whitespace_mapped(self, text, start_line=1, start_col=0):
+        if not text:
+            return []
+        cnt = ctypes.c_int(0)
+        arr = self.lib.np_scan_whitespace_mapped(
+            text.encode("utf-8"), int(start_line), int(start_col), ctypes.byref(cnt)
+        )
+        if not arr:
+            return []
+        n = cnt.value
+        if n == 0:
+            self.lib.np_free(arr)
+            return []
+        out = [(arr[i], arr[i + 1], arr[i + 2], arr[i + 3], arr[i + 4])
+               for i in range(0, n, 5)]
+        self.lib.np_free(arr)
+        return out
+    def auto_session_create(self, prefix, filename="", forced_lang=""):
+        if not prefix:
+            return None
+        try:
+            h = self.lib.np_auto_session_create(
+                prefix.encode("utf-8"),
+                (filename or "").encode("utf-8"),
+                (forced_lang or "").encode("utf-8"),
+            )
+        except Exception:
+            return None
+        return h or None
+    def auto_session_feed(self, handle, text):
+        if not handle or not text:
+            return
+        try:
+            self.lib.np_auto_session_feed(handle, text.encode("utf-8"))
+        except Exception:
+            pass
+    def auto_session_finish(self, handle, max_results=80):
+        if not handle:
+            return []
+        cnt = ctypes.c_int(0)
+        ptr = self.lib.np_auto_session_finish(handle, int(max_results), ctypes.byref(cnt))
+        if not ptr:
+            return []
+        try:
+            raw = ctypes.string_at(ptr)
+            text = raw.decode("utf-8", errors="replace") if raw else ""
+        finally:
+            self.lib.np_free(ptr)
+        if not text:
+            return []
+        return [line for line in text.split("\n") if line]
+    def auto_session_destroy(self, handle):
+        if handle:
+            try:
+                self.lib.np_auto_session_destroy(handle)
+            except Exception:
+                pass
+    def word_session_create(self, word):
+        if not word:
+            return None
+        try:
+            handle = self.lib.np_word_session_create(word.encode("utf-8"))
+        except Exception:
+            return None
+        return handle or None
+    def word_session_feed(self, handle, text, chunk_lines):
+        if not handle or not text or int(chunk_lines) <= 0:
+            return []
+        cnt = ctypes.c_int(0)
+        arr = self.lib.np_word_session_feed(
+            handle, text.encode("utf-8"), int(chunk_lines), ctypes.byref(cnt)
+        )
+        if not arr:
+            return []
+        n = cnt.value
+        if n == 0:
+            self.lib.np_free(arr)
+            return []
+        out = [(arr[i], arr[i + 1], arr[i + 2], arr[i + 3])
+               for i in range(0, n, 4)]
+        self.lib.np_free(arr)
+        return out
+    def word_session_destroy(self, handle):
+        if handle:
+            try:
+                self.lib.np_word_session_destroy(handle)
+            except Exception:
+                pass
+    def bracket_session_create(self, open_ch, close_ch, direction):
+        if not open_ch or not close_ch:
+            return None
+        try:
+            handle = self.lib.np_bracket_session_create(
+                str(open_ch).encode("utf-8"), str(close_ch).encode("utf-8"), int(direction)
+            )
+        except Exception:
+            return None
+        return handle or None
+    def bracket_session_feed(self, handle, text, start_line, start_col):
+        if not handle or not text:
+            return None
+        cnt = ctypes.c_int(0)
+        arr = self.lib.np_bracket_session_feed(
+            handle, text.encode("utf-8"), int(start_line), int(start_col), ctypes.byref(cnt)
+        )
+        if not arr:
+            return None
+        try:
+            if cnt.value < 2:
+                return None
+            return int(arr[0]), int(arr[1])
+        finally:
+            self.lib.np_free(arr)
+    def bracket_session_destroy(self, handle):
+        if handle:
+            try:
+                self.lib.np_bracket_session_destroy(handle)
+            except Exception:
+                pass
     def compute_folds(self, start_line, end_line, use_text, ranges_use, lang_name,
                       old_folds, delta, old_k, total_lines, full, reached_end):
         rlist = list(ranges_use or [])
@@ -517,6 +891,178 @@ class NotepadCore:
         except Exception:
             return []
 
+    def binary_create(self):
+        try:
+            handle = self.lib.np_bin_create()
+            return handle or None
+        except Exception:
+            return None
+
+    def binary_destroy(self, handle):
+        if handle:
+            try:
+                self.lib.np_bin_destroy(handle)
+            except Exception:
+                pass
+
+    def binary_load(self, handle, path):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_load(handle, str(path or "").encode("utf-8")))
+
+    def binary_save(self, handle, path):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_save(handle, str(path or "").encode("utf-8")))
+
+    def binary_size(self, handle):
+        if not handle:
+            return 0
+        return int(self.lib.np_bin_size(handle))
+
+    def binary_get_byte(self, handle, offset):
+        if not handle:
+            return -1
+        return int(self.lib.np_bin_get_byte(handle, int(offset)))
+
+    def binary_get_data(self, handle):
+        if not handle:
+            return b""
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_bin_get_data(handle, ctypes.byref(n))
+        if not ptr:
+            return b""
+        try:
+            return ctypes.string_at(ptr, n.value)
+        finally:
+            self.lib.np_free(ptr)
+
+    def binary_set_byte(self, handle, offset, value):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_set_byte(handle, int(offset), int(value)))
+
+    def binary_set_cursor(self, handle, offset, nibble=0, col=0):
+        if not handle:
+            return
+        self.lib.np_bin_set_cursor(handle, int(offset), int(nibble), int(col))
+
+    def binary_get_state(self, handle):
+        sz = ctypes.c_int64(0)
+        off = ctypes.c_int64(0)
+        nib = ctypes.c_int(0)
+        col = ctypes.c_int(0)
+        mod = ctypes.c_int(0)
+        und = ctypes.c_int(0)
+        red = ctypes.c_int(0)
+        if handle:
+            self.lib.np_bin_get_state(
+                handle, ctypes.byref(sz), ctypes.byref(off),
+                ctypes.byref(nib), ctypes.byref(col), ctypes.byref(mod),
+                ctypes.byref(und), ctypes.byref(red)
+            )
+        return {
+            "size": int(sz.value),
+            "offset": int(off.value),
+            "nibble": int(nib.value),
+            "col": "ascii" if col.value else "hex",
+            "modified": bool(mod.value),
+            "undo": int(und.value),
+            "redo": int(red.value),
+        }
+
+    def binary_input_hex(self, handle, digit):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_input_hex(handle, int(digit)))
+
+    def binary_input_ascii(self, handle, ch):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_input_ascii(handle, int(ch)))
+
+    def binary_insert_byte(self, handle):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_insert_byte(handle))
+
+    def binary_delete_byte(self, handle):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_delete_byte(handle))
+
+    def binary_undo(self, handle):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_undo(handle))
+
+    def binary_redo(self, handle):
+        if not handle:
+            return False
+        return bool(self.lib.np_bin_redo(handle))
+
+    def binary_render_rows(self, handle, start_row, row_count, bytes_per_row=16):
+        if not handle:
+            return []
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_bin_render_rows(
+            handle, int(start_row), int(row_count), int(bytes_per_row), ctypes.byref(n)
+        )
+        if not ptr:
+            return []
+        try:
+            raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+            data = json.loads(raw)
+        except Exception:
+            return []
+        finally:
+            self.lib.np_free(ptr)
+        if not isinstance(data, list):
+            return []
+        out = []
+        for row in data:
+            if isinstance(row, list) and len(row) >= 3:
+                out.append((int(row[0]), str(row[1]), str(row[2])))
+        return out
+
+    def binary_find_all(self, handle, query, mode=0, match_case=False):
+        if not handle:
+            return {"ok": False, "length": 0, "matches": []}
+        q = query.encode("utf-8") if isinstance(query, str) else bytes(query or b"")
+        n = ctypes.c_int(0)
+        ptr = self.lib.np_bin_find_all(
+            handle, q, len(q), int(mode), 1 if match_case else 0, ctypes.byref(n)
+        )
+        if not ptr:
+            return {"ok": False, "length": 0, "matches": []}
+        try:
+            raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
+            data = json.loads(raw)
+        except Exception:
+            data = {"ok": False, "length": 0, "matches": []}
+        finally:
+            self.lib.np_free(ptr)
+        return data if isinstance(data, dict) else {"ok": False, "length": 0, "matches": []}
+
+    def binary_replace_all(self, handle, query, replacement, mode=0, match_case=False):
+        if not handle:
+            return False, -1
+        q = query.encode("utf-8") if isinstance(query, str) else bytes(query or b"")
+        r = replacement.encode("utf-8") if isinstance(replacement, str) else bytes(replacement or b"")
+        cnt = ctypes.c_int(-1)
+        ok = self.lib.np_bin_replace_all(
+            handle, q, len(q), r, len(r), int(mode), 1 if match_case else 0, ctypes.byref(cnt)
+        )
+        return bool(ok), int(cnt.value)
+
+    def is_binary_file(self, path):
+        if not path:
+            return False
+        try:
+            return bool(self.lib.np_is_binary_file(str(path).encode("utf-8")))
+        except Exception:
+            return False
+
     def find_matching_bracket(self, text, cursor_pos):
         if not text:
             return None
@@ -562,7 +1108,8 @@ class NotepadCore:
         self.lib.np_free(ptr)
         return s
     def macro_from_json(self, handle, js):
-        self.lib.np_macro_from_json(handle, js.encode("utf-8"))
+        self.lib.np_macro_from_json.restype = ctypes.c_int
+        return bool(self.lib.np_macro_from_json(handle, js.encode("utf-8")))
     def macro_play(self, handle, text, count=1):
         n = ctypes.c_int(0)
         cur = ctypes.c_int(0)

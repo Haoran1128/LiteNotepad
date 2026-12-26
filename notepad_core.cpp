@@ -7,12 +7,13 @@
 #include <cstring>
 #include <cctype>
 #include <fstream>
-#include <iostream>
 #include <filesystem>
 #include <unordered_set>
 #include <unordered_map>
 #include <map>
 #include <string_view>
+
+namespace fs = std::filesystem;
 
 #ifdef _WIN32
 #  ifndef _WIN32_WINNT
@@ -20,6 +21,8 @@
 #  endif
 #  define EXPORT extern "C" __declspec(dllexport)
 #  include <windows.h>
+#  include <shellapi.h>
+#  include <objbase.h>
 #else
 #  define EXPORT extern "C" __attribute__((visibility("default")))
 #endif
@@ -30,15 +33,6 @@ static size_t utf8_len(unsigned char c) {
     if ((c & 0xF0) == 0xE0) return 3;
     if ((c & 0xF8) == 0xF0) return 4;
     return 1;
-}
-
-static std::string regex_escape(const std::string& s) {
-    std::string out; out.reserve(s.size() * 2);
-    for (char c : s) {
-        if (strchr(".^$|()[]{}*+?\\", c) && c) out += '\\';
-        out += c;
-    }
-    return out;
 }
 
 static bool is_valid_utf8(const std::string& str) {
@@ -89,6 +83,26 @@ static std::vector<int> build_char_index(const std::string& s) {
     }
     idx[s.size()] = cc;
     return idx;
+}
+
+static void map_char_pos(int cs, int char_total, const std::vector<int>& line_starts, int& li, int& col) {
+    if (cs < 0) cs = 0;
+    if (cs > char_total) cs = char_total;
+    std::vector<int>::const_iterator it = std::upper_bound(line_starts.begin(), line_starts.end(), cs);
+    li = (int)(it - line_starts.begin()) - 1;
+    if (li < 0) li = 0;
+    col = cs - line_starts[li];
+}
+
+template <typename T>
+static void sort_ac_candidates(std::vector<T>& cands) {
+    std::sort(cands.begin(), cands.end(), [](const T& a, const T& b) {
+        if (a.exact != b.exact) return a.exact > b.exact;
+        if (a.kw != b.kw) return a.kw > b.kw;
+        if (a.freq != b.freq) return a.freq > b.freq;
+        if (a.w.size() != b.w.size()) return a.w.size() < b.w.size();
+        return a.w < b.w;
+    });
 }
 
 static std::string utf16_to_utf8(const std::string& utf16, bool is_le) {
@@ -249,6 +263,34 @@ enum NpLangId {
     NP_LANG_TERRAFORM
 };
 
+struct NpUdlDef {
+    int id = 0;
+    std::string name;
+    std::string display;
+    std::vector<std::string> extensions;
+    bool case_sensitive = false;
+    std::unordered_set<std::string> keywords_lookup;
+    std::unordered_set<std::string> types_lookup;
+    std::unordered_set<std::string> builtins_lookup;
+    std::vector<std::string> keyword_words;
+    std::vector<std::string> type_words;
+    std::vector<std::string> builtin_words;
+    std::vector<std::string> line_comments;
+    std::string block_start;
+    std::string block_end;
+    std::vector<std::string> string_delimiters;
+    std::string escape_char;
+    bool highlight_numbers = true;
+    bool multiline_strings = false;
+    bool fold_brackets = true;
+};
+static std::vector<NpUdlDef> g_udl_defs;
+static std::unordered_map<std::string, int> g_udl_by_name;
+static const NpUdlDef* np_udl_by_id(int id) {
+    if (id <= 0 || id > (int)g_udl_defs.size()) return nullptr;
+    return &g_udl_defs[(size_t)id - 1];
+}
+
 struct NpLexerState {
     int in_block_comment;
     int in_raw_string;
@@ -295,6 +337,49 @@ static std::string np_to_lower(const std::string& s) {
     std::string out; out.reserve(s.size());
     for (char c : s) out.push_back(np_lower(c));
     return out;
+}
+static std::string np_udl_trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') a++;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') b--;
+    return s.substr(a, b - a);
+}
+static bool np_udl_ext_matches(const std::string& filename, const NpUdlDef& def) {
+    if (filename.empty() || def.extensions.empty()) return false;
+    size_t slash = filename.find_last_of("/\\");
+    std::string base = np_to_lower(slash == std::string::npos ? filename : filename.substr(slash + 1));
+    if (base.empty()) return false;
+    for (const auto& raw_ext : def.extensions) {
+        std::string ext = np_to_lower(np_udl_trim(raw_ext));
+        while (!ext.empty() && (ext[0] == '.' || ext[0] == '*')) ext.erase(0, 1);
+        if (ext.empty()) continue;
+        if (base == ext) return true;
+        std::string suffix = "." + ext;
+        if (base.size() > suffix.size() &&
+            base.compare(base.size() - suffix.size(), suffix.size(), suffix) == 0) return true;
+    }
+    return false;
+}
+static const NpUdlDef* np_udl_resolve(const std::string& filename, const std::string& forced) {
+    if (g_udl_defs.empty()) return nullptr;
+    std::string low = np_to_lower(np_udl_trim(forced));
+    if (!low.empty()) {
+        if (low == "auto" || low == "auto (by file extension)" || low == "text_only") {
+            low.clear();
+        } else if (low.compare(0, 4, "udl:") == 0) {
+            std::string target = np_udl_trim(low.substr(4));
+            if (target.empty()) return nullptr;
+            auto it = g_udl_by_name.find(target);
+            return it == g_udl_by_name.end() ? nullptr : &g_udl_defs[(size_t)it->second];
+        } else {
+            auto it = g_udl_by_name.find(low);
+            return it == g_udl_by_name.end() ? nullptr : &g_udl_defs[(size_t)it->second];
+        }
+    }
+    for (const auto& def : g_udl_defs) {
+        if (np_udl_ext_matches(filename, def)) return &def;
+    }
+    return nullptr;
 }
 
 static const std::unordered_set<std::string_view>& np_kw_php();
@@ -961,8 +1046,8 @@ static void np_highlight_code_generic(const std::string& src, size_t scan_start,
             lang != NP_LANG_VHDL) {
             size_t close = src.find("*/", i + 2);
             size_t ce = (close == std::string::npos || close + 2 > n) ? n : close + 2;
+            st.in_block_comment = 1;
             NpLexerState block_st = st;
-            block_st.in_block_comment = 1;
             np_emit_block_with_lines(src, i, ce, comment_tag, block_st, 0, out, line_states);
             i = ce;
             if (close != std::string::npos && close + 2 <= n) st.in_block_comment = 0;
@@ -1802,9 +1887,219 @@ static void np_highlight_diff(const std::string& src, size_t scan_start, size_t 
     }
 }
 
+static bool np_udl_prefix_at(const std::string& src, size_t i, size_t n, const std::string& tok) {
+    return !tok.empty() && i <= n && tok.size() <= n - i && src.compare(i, tok.size(), tok) == 0;
+}
+
+static void np_highlight_udl(const std::string& src, size_t scan_start, size_t scan_end,
+                             const NpUdlDef& def, NpLexerState& st,
+                             std::vector<NpRangeEx>& out,
+                             std::vector<NpLexerState>& line_states) {
+    size_t i = scan_start;
+    size_t n = scan_end;
+    bool has_block = !def.block_start.empty() && !def.block_end.empty();
+    if (st.in_block_comment && !has_block) st.in_block_comment = 0;
+    if (st.in_multi_string) {
+        int si = st.string_quote - 1;
+        if (!def.multiline_strings || si < 0 || si >= (int)def.string_delimiters.size()) {
+            st.in_multi_string = 0;
+            st.string_quote = 0;
+        }
+    }
+    while (i < n) {
+        unsigned char c = (unsigned char)src[i];
+        if (st.in_block_comment) {
+            size_t close = src.find(def.block_end, i);
+            size_t ce = (close == std::string::npos || close + def.block_end.size() > n)
+                        ? n : close + def.block_end.size();
+            NpLexerState block_st = st;
+            block_st.in_block_comment = 1;
+            np_emit_block_with_lines(src, i, ce, TAG_LANG_COMMENT, block_st, 0, out, line_states);
+            i = ce;
+            if (close != std::string::npos && close + def.block_end.size() <= n)
+                st.in_block_comment = 0;
+            continue;
+        }
+        if (st.in_multi_string) {
+            int si = st.string_quote - 1;
+            const std::string& delim = def.string_delimiters[(size_t)si];
+            size_t p = i;
+            bool closed = false;
+            while (p < n) {
+                if (!def.escape_char.empty() && np_udl_prefix_at(src, p, n, def.escape_char)) {
+                    size_t q = p + def.escape_char.size();
+                    if (q < n) p = (src[q] == '\n') ? q : q + 1;
+                    else p = n;
+                    continue;
+                }
+                if (np_udl_prefix_at(src, p, n, delim)) {
+                    p += delim.size();
+                    closed = true;
+                    break;
+                }
+                p++;
+            }
+            NpLexerState block_st = st;
+            block_st.in_multi_string = 1;
+            block_st.string_quote = si + 1;
+            np_emit_block_with_lines(src, i, p, TAG_LANG_STRING, block_st, 0, out, line_states);
+            i = p;
+            if (closed) {
+                st.in_multi_string = 0;
+                st.string_quote = 0;
+            }
+            continue;
+        }
+        if (has_block && np_udl_prefix_at(src, i, n, def.block_start)) {
+            size_t cs = i;
+            i += def.block_start.size();
+            size_t close = src.find(def.block_end, i);
+            size_t ce = (close == std::string::npos || close + def.block_end.size() > n)
+                        ? n : close + def.block_end.size();
+            bool closed = close != std::string::npos && close + def.block_end.size() <= n;
+            if (!closed) st.in_block_comment = 1;
+            NpLexerState block_st = st;
+            block_st.in_block_comment = 1;
+            np_emit_block_with_lines(src, cs, ce, TAG_LANG_COMMENT, block_st, 0, out, line_states);
+            i = ce;
+            if (closed) st.in_block_comment = 0;
+            continue;
+        }
+        bool matched_lc = false;
+        for (const auto& lc : def.line_comments) {
+            if (np_udl_prefix_at(src, i, n, lc)) {
+                size_t le = np_find_line_end(src, i, n);
+                np_emit_range(out, i, le, TAG_LANG_COMMENT, 0);
+                i = le;
+                matched_lc = true;
+                break;
+            }
+        }
+        if (matched_lc) continue;
+        int sm = -1;
+        for (int si = 0; si < (int)def.string_delimiters.size(); si++) {
+            if (np_udl_prefix_at(src, i, n, def.string_delimiters[(size_t)si])) {
+                sm = si;
+                break;
+            }
+        }
+        if (sm >= 0) {
+            const std::string& delim = def.string_delimiters[(size_t)sm];
+            size_t cs = i;
+            size_t p = i + delim.size();
+            bool closed = false;
+            if (def.multiline_strings) {
+                while (p < n) {
+                    if (!def.escape_char.empty() && np_udl_prefix_at(src, p, n, def.escape_char)) {
+                        size_t q = p + def.escape_char.size();
+                        if (q < n) p = (src[q] == '\n') ? q : q + 1;
+                        else p = n;
+                        continue;
+                    }
+                    if (np_udl_prefix_at(src, p, n, delim)) {
+                        p += delim.size();
+                        closed = true;
+                        break;
+                    }
+                    p++;
+                }
+                if (!closed) {
+                    st.in_multi_string = 1;
+                    st.string_quote = sm + 1;
+                }
+                NpLexerState block_st = st;
+                block_st.in_multi_string = 1;
+                block_st.string_quote = sm + 1;
+                np_emit_block_with_lines(src, cs, p, TAG_LANG_STRING, block_st, 0, out, line_states);
+                i = p;
+                if (closed) {
+                    st.in_multi_string = 0;
+                    st.string_quote = 0;
+                }
+                continue;
+            }
+            while (p < n) {
+                char ch = src[p];
+                if (ch == '\n') break;
+                if (!def.escape_char.empty() && np_udl_prefix_at(src, p, n, def.escape_char)) {
+                    size_t q = p + def.escape_char.size();
+                    if (q < n && src[q] != '\n') p = q + 1;
+                    else p = q;
+                    continue;
+                }
+                if (np_udl_prefix_at(src, p, n, delim)) {
+                    p += delim.size();
+                    closed = true;
+                    break;
+                }
+                p++;
+            }
+            (void)closed;
+            np_emit_range(out, cs, p, TAG_LANG_STRING, 0);
+            i = p;
+            continue;
+        }
+        if (c == '\n') {
+            st.at_line_start = 1;
+            line_states.push_back(st);
+            i++;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
+        if (np_is_ident_start(c)) {
+            size_t s = i;
+            while (i < n && np_is_ident_char((unsigned char)src[i])) i++;
+            std::string word = src.substr(s, i - s);
+            std::string key = def.case_sensitive ? word : np_to_lower(word);
+            int tid = -1;
+            if (def.keywords_lookup.count(key)) tid = TAG_LANG_KEYWORD;
+            else if (def.types_lookup.count(key)) tid = TAG_LANG_TYPE;
+            else if (def.builtins_lookup.count(key)) tid = TAG_LANG_BUILTIN;
+            else {
+                size_t p = i;
+                while (p < n && (src[p] == ' ' || src[p] == '\t')) p++;
+                if (p < n && src[p] == '(') tid = TAG_LANG_FUNC;
+            }
+            if (tid >= 0) np_emit_range(out, s, i, tid, 0);
+            st.at_line_start = 0;
+            continue;
+        }
+        if (def.highlight_numbers && c >= '0' && c <= '9') {
+            size_t s = i;
+            i = np_scan_number(src, i, n);
+            if (i <= s) i = s + 1;
+            np_emit_range(out, s, i, TAG_LANG_NUMBER, 0);
+            st.at_line_start = 0;
+            continue;
+        }
+        const char* ops = "+-*/%=!<>&|^~?:";
+        const char* puncs = "(){}[].,;";
+        if (strchr(ops, (int)c)) {
+            np_emit_range(out, i, i + 1, TAG_LANG_OP, 0);
+            i++;
+            st.at_line_start = 0;
+            continue;
+        }
+        if (strchr(puncs, (int)c)) {
+            int fold = 0;
+            if (def.fold_brackets) {
+                if (c == '{' || c == '[' || c == '(') fold = 1;
+                else if (c == '}' || c == ']' || c == ')') fold = -1;
+            }
+            np_emit_range(out, i, i + 1, TAG_LANG_PUNC, fold);
+            i++;
+            st.at_line_start = 0;
+            continue;
+        }
+        i++;
+        st.at_line_start = 0;
+    }
+}
+
 EXPORT const char* np_get_language_name(const char* filename, const char* forced_lang) {
     std::string fn = filename ? filename : "";
     std::string fl = forced_lang ? forced_lang : "";
+    if (const NpUdlDef* udl = np_udl_resolve(fn, fl)) return udl->display.c_str();
     switch (np_detect_lang(fn, fl)) {
         case NP_LANG_CPP: return "C++";
         case NP_LANG_PYTHON: return "Python";
@@ -1842,6 +2137,7 @@ EXPORT const char* np_get_language_name(const char* filename, const char* forced
 EXPORT int np_language_capabilities(const char* filename, const char* forced_lang) {
     std::string fn = filename ? filename : "";
     std::string fl = forced_lang ? forced_lang : "";
+    if (np_udl_resolve(fn, fl)) return 1 | 4;
     std::string lfl = np_to_lower(fl);
     if (lfl == "auto" || lfl == "auto (by file extension)" || lfl == "text_only") fl.clear();
     NpLangId lang = np_detect_lang(fn, fl);
@@ -1869,53 +2165,10 @@ EXPORT int np_language_capabilities(const char* filename, const char* forced_lan
     return mask;
 }
 
-EXPORT int* np_syntax_highlight_partial(
-    const char* text,
-    const NpLexerState* start_state,
-    const char* filename,
-    const char* forced_lang,
-    NpLexerState* out_states,
-    int out_states_cap,
-    NpLexerState* out_end_state,
-    int* out_line_count,
-    int* out_count)
-{
-    if (out_count) *out_count = 0;
-    if (out_line_count) *out_line_count = 0;
-    if (!text || !start_state) return nullptr;
-    std::string full_src(text);
-    if (full_src.size() > 8 * 1024 * 1024) return nullptr;
-    size_t scan_end = full_src.size();
-    if (out_states && out_states_cap > 0) {
-        int seen = 0;
-        for (size_t i = 0; i < full_src.size(); i++) {
-            if (full_src[i] == '\n') {
-                seen++;
-                if (seen >= out_states_cap) {
-                    scan_end = i + 1;
-                    break;
-                }
-            }
-        }
-    }
-    std::string src = (scan_end == full_src.size()) ? full_src : full_src.substr(0, scan_end);
-
-    std::string fn = filename ? filename : "";
-    std::string fl = forced_lang ? forced_lang : "";
-    NpLangId lang = np_detect_lang(fn, fl);
-    if (lang == NP_LANG_TEXT) {
-        if (out_end_state) *out_end_state = *start_state;
-        return nullptr;
-    }
-
-    NpLexerState st = *start_state;
-    st.lang_id = (int)lang;
-    if (!(st.in_block_comment || st.in_raw_string || st.in_multi_string))
-        st.at_line_start = 1;
-
-    std::vector<NpRangeEx> ranges;
-    std::vector<NpLexerState> line_states;
-
+static void np_run_syntax_highlighter(const std::string& src, NpLangId lang, NpLexerState& st,
+                                      std::vector<NpRangeEx>& ranges,
+                                      std::vector<NpLexerState>& line_states) {
+    if (lang == NP_LANG_TEXT) return;
     size_t n = src.size();
     switch (lang) {
         case NP_LANG_HTML:
@@ -1945,6 +2198,61 @@ EXPORT int* np_syntax_highlight_partial(
         default:
             np_highlight_code_generic(src, 0, n, lang, st, ranges, line_states);
             break;
+    }
+}
+
+EXPORT int* np_syntax_highlight_partial(
+    const char* text,
+    const NpLexerState* start_state,
+    const char* filename,
+    const char* forced_lang,
+    NpLexerState* out_states,
+    int out_states_cap,
+    NpLexerState* out_end_state,
+    int* out_line_count,
+    int* out_count)
+{
+    if (out_count) *out_count = 0;
+    if (out_line_count) *out_line_count = 0;
+    if (!text || !start_state) return nullptr;
+    std::string full_src(text);
+    size_t scan_end = full_src.size();
+    if (out_states && out_states_cap > 0) {
+        int seen = 0;
+        for (size_t i = 0; i < full_src.size(); i++) {
+            if (full_src[i] == '\n') {
+                seen++;
+                if (seen >= out_states_cap) {
+                    scan_end = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+    std::string src = (scan_end == full_src.size()) ? full_src : full_src.substr(0, scan_end);
+
+    std::string fn = filename ? filename : "";
+    std::string fl = forced_lang ? forced_lang : "";
+    const NpUdlDef* udl = np_udl_resolve(fn, fl);
+    NpLangId lang = udl ? NP_LANG_TEXT : np_detect_lang(fn, fl);
+    if (!udl && lang == NP_LANG_TEXT) {
+        if (out_end_state) *out_end_state = *start_state;
+        return nullptr;
+    }
+
+    NpLexerState st = *start_state;
+    std::vector<NpRangeEx> ranges;
+    std::vector<NpLexerState> line_states;
+    if (udl) {
+        st.lang_id = 0;
+        if (!(st.in_block_comment || st.in_multi_string))
+            st.at_line_start = 1;
+        np_highlight_udl(src, 0, src.size(), *udl, st, ranges, line_states);
+    } else {
+        st.lang_id = (int)lang;
+        if (!(st.in_block_comment || st.in_raw_string || st.in_multi_string))
+            st.at_line_start = 1;
+        np_run_syntax_highlighter(src, lang, st, ranges, line_states);
     }
 
     if (out_end_state) *out_end_state = st;
@@ -1986,10 +2294,11 @@ EXPORT int* np_syntax_highlight(const char* text, const char* filename, const ch
     std::string src(text);
     std::string fn = filename ? filename : "";
     std::string fl = forced_lang ? forced_lang : "";
-    NpLangId lang = np_detect_lang(fn, fl);
-    if (lang == NP_LANG_TEXT) return nullptr;
+    const NpUdlDef* udl = np_udl_resolve(fn, fl);
+    NpLangId lang = udl ? NP_LANG_TEXT : np_detect_lang(fn, fl);
+    if (!udl && lang == NP_LANG_TEXT) return nullptr;
 
-    NpLexerState st = np_make_initial_state((int)lang);
+    NpLexerState st = np_make_initial_state(udl ? 0 : (int)lang);
     NpLexerState end_st{};
     int line_count = 0;
     int count4 = 0;
@@ -3613,6 +3922,232 @@ EXPORT char* np_find_in_files(const char* root_dir, const char* pattern,
     return dup_string(json, out_len);
 }
 
+static std::string np_folder_lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+static fs::path np_folder_from_utf8(const std::string& s) {
+#ifdef _WIN32
+    return fs::path(np_utf8_to_wide(s));
+#else
+    return fs::path(s);
+#endif
+}
+
+static std::string np_folder_to_utf8(const fs::path& p) {
+#ifdef _WIN32
+    return np_wide_to_utf8(p.wstring());
+#else
+    return p.string();
+#endif
+}
+
+static std::unordered_set<std::string> np_folder_parse_hidden(const char* hidden_dirs) {
+    std::unordered_set<std::string> hidden;
+    if (!hidden_dirs || !*hidden_dirs) return hidden;
+    std::string list(hidden_dirs);
+    size_t pos = 0;
+    while (pos <= list.size()) {
+        size_t end = list.find_first_of(";,", pos);
+        if (end == std::string::npos) end = list.size();
+        std::string item = list.substr(pos, end - pos);
+        size_t a = item.find_first_not_of(" \t\r\n");
+        size_t b = item.find_last_not_of(" \t\r\n");
+        if (a != std::string::npos) {
+            item = item.substr(a, b - a + 1);
+            if (!item.empty()) hidden.insert(np_folder_lower(item));
+        }
+        if (end >= list.size()) break;
+        pos = end + 1;
+    }
+    return hidden;
+}
+
+static bool np_folder_is_directory(const fs::directory_entry& de) {
+    std::error_code ec;
+    if (de.is_directory(ec)) return true;
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesW(de.path().c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    return false;
+#endif
+}
+
+struct NpFolderEntry {
+    std::string name;
+    fs::path path;
+    bool is_dir;
+};
+
+EXPORT char* np_folder_list(const char* folder, const char* hidden_dirs, int* out_len) {
+    if (out_len) *out_len = 0;
+    if (!folder || !*folder) return dup_string("{\"ok\":false,\"entries\":[]}", out_len);
+    std::error_code ec;
+    fs::path root = np_folder_from_utf8(folder);
+    root = fs::absolute(root, ec).lexically_normal();
+    if (ec || !fs::is_directory(root, ec)) return dup_string("{\"ok\":false,\"entries\":[]}", out_len);
+    std::unordered_set<std::string> hidden = np_folder_parse_hidden(hidden_dirs);
+    std::vector<NpFolderEntry> entries;
+    fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+    fs::directory_iterator end;
+    if (ec) return dup_string("{\"ok\":false,\"entries\":[]}", out_len);
+    for (; it != end; it.increment(ec)) {
+        if (ec) { ec.clear(); continue; }
+        const fs::directory_entry& de = *it;
+        std::string name = np_folder_to_utf8(de.path().filename());
+        if (name.empty()) continue;
+        bool is_dir = np_folder_is_directory(de);
+        if (is_dir && hidden.count(np_folder_lower(name))) continue;
+        entries.push_back({name, de.path(), is_dir});
+    }
+    std::sort(entries.begin(), entries.end(), [](const NpFolderEntry& a, const NpFolderEntry& b) {
+        if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
+        std::string la = np_folder_lower(a.name);
+        std::string lb = np_folder_lower(b.name);
+        if (la != lb) return la < lb;
+        return a.name < b.name;
+    });
+    std::string root_path = np_folder_to_utf8(root);
+    std::string root_name = np_folder_to_utf8(root.filename());
+    if (root_name.empty()) root_name = root_path;
+    std::string json = "{\"ok\":true,\"path\":\"" + np_json_escape(root_path) +
+                       "\",\"name\":\"" + np_json_escape(root_name) + "\",\"entries\":[";
+    for (size_t i = 0; i < entries.size(); i++) {
+        if (i) json += ",";
+        json += "{\"name\":\"" + np_json_escape(entries[i].name) +
+                "\",\"path\":\"" + np_json_escape(np_folder_to_utf8(entries[i].path)) +
+                "\",\"is_dir\":" + (entries[i].is_dir ? "true" : "false") + "}";
+    }
+    json += "]}";
+    return dup_string(json, out_len);
+}
+
+EXPORT char* np_folder_search(const char* folder, const char* query, const char* hidden_dirs,
+                              int max_results, int* out_truncated, int* out_len) {
+    if (out_truncated) *out_truncated = 0;
+    if (out_len) *out_len = 0;
+    if (!folder || !*folder || !query || !*query) return dup_string("{\"ok\":false,\"matches\":[]}", out_len);
+    std::error_code ec;
+    fs::path root = np_folder_from_utf8(folder);
+    root = fs::absolute(root, ec).lexically_normal();
+    if (ec || !fs::is_directory(root, ec)) return dup_string("{\"ok\":false,\"matches\":[]}", out_len);
+    int limit = max_results > 0 ? max_results : 500;
+    std::unordered_set<std::string> hidden = np_folder_parse_hidden(hidden_dirs);
+    std::string qlow = np_folder_lower(std::string(query));
+    std::vector<NpFolderEntry> matches;
+    int truncated = 0;
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+    fs::recursive_directory_iterator end;
+    if (ec) return dup_string("{\"ok\":false,\"matches\":[]}", out_len);
+    for (; it != end; it.increment(ec)) {
+        if (ec) { ec.clear(); continue; }
+        const fs::directory_entry& de = *it;
+        std::string name = np_folder_to_utf8(de.path().filename());
+        if (name.empty()) continue;
+        if (np_folder_is_directory(de)) {
+            if (hidden.count(np_folder_lower(name))) it.disable_recursion_pending();
+            continue;
+        }
+        if (!de.is_regular_file(ec)) continue;
+        if (np_folder_lower(name).find(qlow) == std::string::npos) continue;
+        fs::path rel = de.path().lexically_relative(root);
+        if (rel.empty()) rel = de.path().filename();
+        rel.make_preferred();
+        matches.push_back({np_folder_to_utf8(rel), de.path(), false});
+        if ((int)matches.size() >= limit) { truncated = 1; break; }
+    }
+    std::sort(matches.begin(), matches.end(), [](const NpFolderEntry& a, const NpFolderEntry& b) {
+        std::string la = np_folder_lower(a.name);
+        std::string lb = np_folder_lower(b.name);
+        if (la != lb) return la < lb;
+        return a.name < b.name;
+    });
+    std::string json = "{\"ok\":true,\"matches\":[";
+    for (size_t i = 0; i < matches.size(); i++) {
+        if (i) json += ",";
+        json += "{\"name\":\"" + np_json_escape(matches[i].name) +
+                "\",\"path\":\"" + np_json_escape(np_folder_to_utf8(matches[i].path)) +
+                "\",\"is_dir\":false}";
+    }
+    json += "],\"truncated\":" + std::string(truncated ? "true" : "false") + "}";
+    if (out_truncated) *out_truncated = truncated;
+    return dup_string(json, out_len);
+}
+
+EXPORT int np_fs_create(const char* path, int is_dir) {
+    if (!path || !*path) return 1;
+    fs::path p = np_folder_from_utf8(path);
+    std::error_code ec;
+    if (fs::exists(p, ec)) return 2;
+#ifdef _WIN32
+    if (is_dir) {
+        if (fs::create_directory(p, ec) && !ec) return 0;
+        return ec && ec != std::errc::file_exists ? 3 : 2;
+    }
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) ? 2 : 3;
+    }
+    CloseHandle(h);
+    return 0;
+#else
+    if (is_dir) {
+        if (fs::create_directory(p, ec) && !ec) return 0;
+        return ec && ec != std::errc::file_exists ? 3 : 2;
+    }
+    std::ofstream out(p, std::ios::binary);
+    if (!out) return 3;
+    return 0;
+#endif
+}
+
+EXPORT int np_fs_rename(const char* old_path, const char* new_path) {
+    if (!old_path || !*old_path || !new_path || !*new_path) return 1;
+    fs::path a = np_folder_from_utf8(old_path);
+    fs::path b = np_folder_from_utf8(new_path);
+    std::error_code ec;
+    if (!fs::exists(a, ec)) return 4;
+    ec.clear();
+    if (fs::exists(b, ec)) return 2;
+    ec.clear();
+    fs::rename(a, b, ec);
+    if (ec) return 3;
+    return 0;
+}
+
+EXPORT int np_fs_delete_recycle(const char* path) {
+    if (!path || !*path) return 1;
+#ifdef _WIN32
+    fs::path p = np_folder_from_utf8(path);
+    std::error_code ec;
+    if (!fs::exists(p, ec)) return 4;
+    std::wstring wpath = p.lexically_normal().wstring();
+    if (wpath.size() >= 2) {
+        std::wstring root = p.root_path().wstring();
+        UINT drive_type = GetDriveTypeW(root.empty() ? nullptr : root.c_str());
+        if (drive_type != DRIVE_FIXED) return 6;
+    }
+    std::vector<wchar_t> from(wpath.begin(), wpath.end());
+    from.push_back(L'\0');
+    from.push_back(L'\0');
+    SHFILEOPSTRUCTW op = {};
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.data();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    int rc = SHFileOperationW(&op);
+    if (SUCCEEDED(hr)) CoUninitialize();
+    if (rc != 0) return 10 + rc;
+    if (op.fAnyOperationsAborted) return 5;
+    return 0;
+#else
+    return 3;
+#endif
+}
+
 EXPORT char* np_line_op(const char* text, int line, int op, int* out_line, int* out_len) {
     if (out_line) *out_line = line;
     if (out_len) *out_len = 0;
@@ -4026,6 +4561,249 @@ EXPORT int* np_scan_whitespace(const char* text, int* out_count) {
     return r;
 }
 
+EXPORT int* np_scan_whitespace_mapped(const char* text, int start_line, int start_col, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!text) return nullptr;
+    std::string s(text);
+    if (start_line < 1) start_line = 1;
+    if (start_col < 0) start_col = 0;
+    std::vector<int> out;
+    int line = start_line, col = start_col;
+    int run_kind = -1, run_l = 0, run_c = 0;
+    auto flush_run = [&](int end_l, int end_c) {
+        if (run_kind < 0) return;
+        out.push_back(run_l);
+        out.push_back(run_c);
+        out.push_back(end_l);
+        out.push_back(end_c);
+        out.push_back(run_kind);
+        run_kind = -1;
+    };
+    size_t p = 0;
+    while (p < s.size()) {
+        size_t l = 0;
+        uint32_t cp = np_decode_utf8_cp(s, p, l);
+        if (l == 0) {
+            flush_run(line, col);
+            p++;
+            col++;
+            continue;
+        }
+        int kind = cp == ' ' ? 0 : (cp == '\t' ? 1 : (cp == '\n' ? 2 : -1));
+        if (kind >= 0) {
+            if (run_kind != kind) {
+                flush_run(line, col);
+                run_kind = kind;
+                run_l = line;
+                run_c = col;
+            }
+        } else {
+            flush_run(line, col);
+        }
+        if (cp == '\n') {
+            line++;
+            col = 0;
+        } else {
+            col++;
+        }
+        p += l;
+    }
+    flush_run(line, col);
+    if (out.empty()) return nullptr;
+    *out_count = (int)out.size();
+    int* r = (int*)malloc(out.size() * sizeof(int));
+    if (!r) { *out_count = 0; return nullptr; }
+    memcpy(r, out.data(), out.size() * sizeof(int));
+    return r;
+}
+
+struct NpWordSession {
+    std::string token;
+    bool left_word;
+    bool right_word;
+    int next_line;
+};
+
+EXPORT void* np_word_session_create(const char* word) {
+    if (!word || !*word) return nullptr;
+    std::string tok(word);
+    if (tok.find('\n') != std::string::npos || tok.find('\r') != std::string::npos) return nullptr;
+    bool all_ws = true;
+    size_t p = 0;
+    while (p < tok.size()) {
+        size_t l = 0;
+        uint32_t cp = np_decode_utf8_cp(tok, p, l);
+        if (l == 0) { all_ws = false; break; }
+        if (!np_py_space_cp(cp)) all_ws = false;
+        p += l;
+    }
+    if (all_ws) return nullptr;
+    if (np_utf8_cp_count(tok) > 64) return nullptr;
+    size_t first_len = 0, last_len = 0;
+    uint32_t first_cp = np_decode_utf8_cp(tok, 0, first_len);
+    uint32_t last_cp = np_prev_utf8_cp(tok, tok.size(), last_len);
+    NpWordSession* s = new NpWordSession();
+    s->token = tok;
+    s->left_word = np_is_word_cp(first_cp);
+    s->right_word = np_is_word_cp(last_cp);
+    s->next_line = 1;
+    return (void*)s;
+}
+
+EXPORT int* np_word_session_feed(void* handle, const char* text, int chunk_lines, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!handle || !text || chunk_lines <= 0) return nullptr;
+    NpWordSession* s = (NpWordSession*)handle;
+    std::string src(text);
+    if (src.empty()) {
+        s->next_line += chunk_lines;
+        return nullptr;
+    }
+    int start_line = s->next_line;
+    std::vector<int> idx = build_char_index(src);
+    std::vector<int> line_starts;
+    line_starts.push_back(0);
+    for (size_t b = 0; b < src.size(); b++) {
+        if (src[b] == '\n') line_starts.push_back(idx[b + 1]);
+    }
+    int char_total = idx[src.size()];
+    std::vector<int> out;
+    const std::string& pat = s->token;
+    size_t pos = 0;
+    while (pos <= src.size()) {
+        size_t st = src.find(pat, pos);
+        if (st == std::string::npos) break;
+        size_t en = st + pat.size();
+        bool ok = true;
+        if (ok && s->left_word && st > 0) {
+            size_t plen = 0;
+            uint32_t prev_cp = np_prev_utf8_cp(src, st, plen);
+            if (np_is_word_cp(prev_cp)) ok = false;
+        }
+        if (ok && s->right_word && en < src.size()) {
+            size_t nlen = 0;
+            uint32_t next_cp = np_decode_utf8_cp(src, en, nlen);
+            if (np_is_word_cp(next_cp)) ok = false;
+        }
+        if (ok) {
+            int l1 = 0, c1 = 0, l2 = 0, c2 = 0;
+            map_char_pos(idx[st], char_total, line_starts, l1, c1);
+            map_char_pos(idx[en], char_total, line_starts, l2, c2);
+            out.push_back(start_line + l1);
+            out.push_back(c1);
+            out.push_back(start_line + l2);
+            out.push_back(c2);
+        }
+        pos = en;
+    }
+    s->next_line += chunk_lines;
+    if (out.empty()) return nullptr;
+    *out_count = (int)out.size();
+    int* r = (int*)malloc(out.size() * sizeof(int));
+    if (!r) { *out_count = 0; return nullptr; }
+    memcpy(r, out.data(), out.size() * sizeof(int));
+    return r;
+}
+
+EXPORT void np_word_session_destroy(void* handle) {
+    if (!handle) return;
+    delete (NpWordSession*)handle;
+}
+
+struct NpBracketSession {
+    char open_ch;
+    char close_ch;
+    int direction;
+    int depth;
+    bool matched;
+    int match_line;
+    int match_col;
+};
+
+EXPORT void* np_bracket_session_create(const char* open_ch, const char* close_ch, int direction) {
+    if (!open_ch || !*open_ch || !close_ch || !*close_ch) return nullptr;
+    NpBracketSession* s = new NpBracketSession();
+    s->open_ch = open_ch[0];
+    s->close_ch = close_ch[0];
+    s->direction = direction < 0 ? -1 : 1;
+    s->depth = 1;
+    s->matched = false;
+    s->match_line = 0;
+    s->match_col = 0;
+    return (void*)s;
+}
+
+EXPORT int* np_bracket_session_feed(void* handle, const char* text, int start_line, int start_col, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!handle || !text) return nullptr;
+    NpBracketSession* s = (NpBracketSession*)handle;
+    if (s->matched) return nullptr;
+    std::string src(text);
+    if (src.empty()) return nullptr;
+    if (start_line < 1) start_line = 1;
+    if (start_col < 0) start_col = 0;
+    struct NpBpPos { int line; int col; char ch; };
+    std::vector<NpBpPos> pos;
+    pos.reserve(src.size());
+    int line = start_line, col = start_col;
+    size_t p = 0;
+    while (p < src.size()) {
+        size_t l = 0;
+        uint32_t cp = np_decode_utf8_cp(src, p, l);
+        if (l == 0) l = 1;
+        char c = src[p];
+        pos.push_back({line, col, c});
+        if (cp == '\n') {
+            line++;
+            col = 0;
+        } else {
+            col++;
+        }
+        p += l;
+    }
+    auto consume = [&](const NpBpPos& pp) -> bool {
+        char c = pp.ch;
+        if (s->direction > 0) {
+            if (c == s->open_ch) s->depth++;
+            else if (c == s->close_ch) s->depth--;
+        } else {
+            if (c == s->close_ch) s->depth++;
+            else if (c == s->open_ch) s->depth--;
+        }
+        if (s->depth <= 0) {
+            s->matched = true;
+            s->match_line = pp.line;
+            s->match_col = pp.col;
+            return true;
+        }
+        return false;
+    };
+    if (s->direction > 0) {
+        for (const auto& pp : pos) {
+            if (pp.ch != s->open_ch && pp.ch != s->close_ch) continue;
+            if (consume(pp)) break;
+        }
+    } else {
+        for (size_t i = pos.size(); i > 0; i--) {
+            const auto& pp = pos[i - 1];
+            if (pp.ch != s->open_ch && pp.ch != s->close_ch) continue;
+            if (consume(pp)) break;
+        }
+    }
+    if (!s->matched) return nullptr;
+    int* res = (int*)malloc(2 * sizeof(int));
+    if (!res) return nullptr;
+    res[0] = s->match_line;
+    res[1] = s->match_col;
+    *out_count = 2;
+    return res;
+}
+
+EXPORT void np_bracket_session_destroy(void* handle) {
+    if (!handle) return;
+    delete (NpBracketSession*)handle;
+}
+
 struct NpFoldRange { int cs, ce, tid, fold; };
 
 EXPORT int* np_compute_folds(
@@ -4039,6 +4817,7 @@ EXPORT int* np_compute_folds(
 {
     if (out_count) *out_count = 0;
     if (out_unresolved) *out_unresolved = 0;
+    (void)total_lines;
     std::string s = use_text ? use_text : "";
     std::vector<uint32_t> cps;
     cps.reserve(s.size());
@@ -4211,6 +4990,245 @@ EXPORT int* np_compute_folds(
     if (!r) { *out_count = 0; return nullptr; }
     memcpy(r, out.data(), out.size() * sizeof(int));
     return r;
+}
+
+struct NpHighlightSession {
+    std::string filename;
+    std::string forced;
+    NpLangId lang;
+    int udl_id;
+    NpLexerState state;
+    int next_line;
+    std::vector<NpLexerState> line_states;
+    std::map<int, int> folds;
+    std::vector<int> fold_stack;
+    std::vector<std::pair<int, int>> py_indent_stack;
+    std::vector<int> folds_flat;
+    bool folds_dirty;
+};
+
+EXPORT void* np_highlight_session_create(const char* filename, const char* forced_lang) {
+    std::string fn = filename ? filename : "";
+    std::string fl = forced_lang ? forced_lang : "";
+    const NpUdlDef* udl = np_udl_resolve(fn, fl);
+    NpLangId lang = udl ? NP_LANG_TEXT : np_detect_lang(fn, fl);
+    NpHighlightSession* s = new NpHighlightSession();
+    s->filename = fn;
+    s->forced = fl;
+    s->lang = lang;
+    s->udl_id = udl ? udl->id : 0;
+    s->state = np_make_initial_state(udl ? 0 : (int)lang);
+    s->next_line = 1;
+    s->folds_dirty = true;
+    return (void*)s;
+}
+
+EXPORT int* np_highlight_session_feed(void* handle, const char* text, int chunk_lines, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!handle || !text || chunk_lines <= 0) return nullptr;
+    NpHighlightSession* s = (NpHighlightSession*)handle;
+    std::string src(text);
+    int start_line = s->next_line;
+    int end_line = start_line + chunk_lines - 1;
+
+    NpLexerState st = s->state;
+    std::vector<NpRangeEx> ranges;
+    std::vector<NpLexerState> chunk_states;
+    const NpUdlDef* udl = np_udl_by_id(s->udl_id);
+    if (udl) {
+        st.lang_id = 0;
+        if (!(st.in_block_comment || st.in_multi_string))
+            st.at_line_start = 1;
+        np_highlight_udl(src, 0, src.size(), *udl, st, ranges, chunk_states);
+    } else {
+        st.lang_id = (int)s->lang;
+        if (!(st.in_block_comment || st.in_raw_string || st.in_multi_string))
+            st.at_line_start = 1;
+        np_run_syntax_highlighter(src, s->lang, st, ranges, chunk_states);
+    }
+    s->state = st;
+
+    int have = std::min((int)chunk_states.size(), chunk_lines);
+    for (int i = 0; i < have; i++) s->line_states.push_back(chunk_states[i]);
+    if (have < chunk_lines) {
+        NpLexerState pad = have > 0 ? chunk_states[have - 1] : st;
+        for (int i = have; i < chunk_lines; i++) s->line_states.push_back(pad);
+    }
+
+    std::vector<int> idx = build_char_index(src);
+    std::vector<int> line_starts;
+    line_starts.reserve((size_t)chunk_lines + 2);
+    line_starts.push_back(0);
+    for (size_t b = 0; b < src.size(); b++) {
+        if (src[b] == '\n') line_starts.push_back(idx[b + 1]);
+    }
+    int char_total = idx[src.size()];
+
+    std::vector<int> out;
+    out.reserve(ranges.size() * 5);
+    for (const auto& r : ranges) {
+        if (r.start >= r.end || r.end > src.size()) continue;
+        int cs = idx[r.start];
+        int ce = idx[r.end];
+        if (ce <= cs) continue;
+        int l1 = 0, c1 = 0, l2 = 0, c2 = 0;
+        map_char_pos(cs, char_total, line_starts, l1, c1);
+        map_char_pos(ce, char_total, line_starts, l2, c2);
+        out.push_back(start_line + l1);
+        out.push_back(c1);
+        out.push_back(start_line + l2);
+        out.push_back(c2);
+        out.push_back(r.tag);
+    }
+
+    if (s->lang == NP_LANG_PYTHON) {
+        std::vector<uint32_t> cps;
+        cps.reserve(src.size());
+        size_t p = 0;
+        while (p < src.size()) {
+            size_t l = 0;
+            uint32_t cp = np_decode_utf8_cp(src, p, l);
+            if (l == 0) break;
+            cps.push_back(cp);
+            p += l;
+        }
+        size_t line_start = 0;
+        int line_idx = 0;
+        while (line_idx < chunk_lines) {
+            size_t e = line_start;
+            while (e < cps.size() && cps[e] != '\n') e++;
+            size_t stc = line_start;
+            while (stc < e && (cps[stc] == ' ' || cps[stc] == '\t')) stc++;
+            if (stc < e) {
+                int indent = (int)(stc - line_start);
+                int cur_line = start_line + line_idx;
+                while (!s->py_indent_stack.empty() && indent <= s->py_indent_stack.back().second) {
+                    int sline = s->py_indent_stack.back().first;
+                    s->py_indent_stack.pop_back();
+                    int end_f = cur_line - 1;
+                    if (sline < end_f) s->folds[sline] = end_f;
+                }
+                size_t hash_pos = e;
+                for (size_t k = stc; k < e; k++) {
+                    if (cps[k] == '#') { hash_pos = k; break; }
+                }
+                size_t rend = hash_pos;
+                while (rend > stc && np_py_space_cp(cps[rend - 1])) rend--;
+                if (rend > stc && cps[rend - 1] == ':')
+                    s->py_indent_stack.push_back({cur_line, indent});
+            }
+            if (e >= cps.size()) break;
+            line_start = e + 1;
+            line_idx++;
+        }
+    } else if (!ranges.empty()) {
+        std::vector<NpRangeEx> fr;
+        fr.reserve(ranges.size());
+        for (const auto& r : ranges) {
+            if (r.fold != 0 && r.start < r.end && r.end <= src.size()) fr.push_back(r);
+        }
+        std::stable_sort(fr.begin(), fr.end(), [&](const NpRangeEx& a, const NpRangeEx& b) {
+            return idx[a.start] < idx[b.start];
+        });
+        for (const auto& r : fr) {
+            int li = 0, col = 0;
+            map_char_pos(idx[r.start], char_total, line_starts, li, col);
+            int line_no = start_line + li;
+            if (line_no > end_line) continue;
+            if (r.fold == 1) {
+                s->fold_stack.push_back(line_no);
+            } else if (r.fold == -1) {
+                if (!s->fold_stack.empty()) {
+                    int sline = s->fold_stack.back();
+                    s->fold_stack.pop_back();
+                    if (sline < line_no) s->folds[sline] = line_no;
+                }
+            } else if (r.fold == 2) {
+                if (!s->fold_stack.empty()) {
+                    int sline = s->fold_stack.back();
+                    s->fold_stack.pop_back();
+                    if (sline < line_no) s->folds[sline] = line_no;
+                    s->fold_stack.push_back(line_no);
+                }
+            }
+        }
+    }
+
+    s->next_line += chunk_lines;
+    s->folds_dirty = true;
+    if (out.empty()) return nullptr;
+    *out_count = (int)out.size();
+    int* res = (int*)malloc(out.size() * sizeof(int));
+    if (!res) { *out_count = 0; return nullptr; }
+    memcpy(res, out.data(), out.size() * sizeof(int));
+    return res;
+}
+
+EXPORT const NpLexerState* np_highlight_session_states(void* handle, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!handle) return nullptr;
+    NpHighlightSession* s = (NpHighlightSession*)handle;
+    *out_count = (int)s->line_states.size();
+    return s->line_states.empty() ? nullptr : s->line_states.data();
+}
+
+EXPORT const int* np_highlight_session_folds(void* handle, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!handle) return nullptr;
+    NpHighlightSession* s = (NpHighlightSession*)handle;
+    if (s->folds_dirty) {
+        s->folds_flat.clear();
+        s->folds_flat.reserve(s->folds.size() * 2);
+        for (const auto& kv : s->folds) {
+            s->folds_flat.push_back(kv.first);
+            s->folds_flat.push_back(kv.second);
+        }
+        s->folds_dirty = false;
+    }
+    *out_count = (int)s->folds_flat.size();
+    return s->folds_flat.empty() ? nullptr : s->folds_flat.data();
+}
+
+EXPORT void np_highlight_session_destroy(void* handle) {
+    if (!handle) return;
+    delete (NpHighlightSession*)handle;
+}
+
+EXPORT int* np_map_syntax_ranges(const char* text, const int* ranges4, int range_count,
+                                 int start_line, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!text || !ranges4 || range_count <= 0) return nullptr;
+    std::string src(text);
+    std::vector<int> idx = build_char_index(src);
+    std::vector<int> line_starts;
+    line_starts.push_back(0);
+    for (size_t b = 0; b < src.size(); b++) {
+        if (src[b] == '\n') line_starts.push_back(idx[b + 1]);
+    }
+    int char_total = idx[src.size()];
+    if (start_line < 1) start_line = 1;
+    std::vector<int> out;
+    out.reserve((size_t)range_count * 5);
+    for (int i = 0; i < range_count; i++) {
+        int cs = ranges4[i * 4];
+        int ce = ranges4[i * 4 + 1];
+        int tid = ranges4[i * 4 + 2];
+        if (ce <= cs) continue;
+        int l1 = 0, c1 = 0, l2 = 0, c2 = 0;
+        map_char_pos(cs, char_total, line_starts, l1, c1);
+        map_char_pos(ce, char_total, line_starts, l2, c2);
+        out.push_back(start_line + l1);
+        out.push_back(c1);
+        out.push_back(start_line + l2);
+        out.push_back(c2);
+        out.push_back(tid);
+    }
+    if (out.empty()) return nullptr;
+    *out_count = (int)out.size();
+    int* res = (int*)malloc(out.size() * sizeof(int));
+    if (!res) { *out_count = 0; return nullptr; }
+    memcpy(res, out.data(), out.size() * sizeof(int));
+    return res;
 }
 
 EXPORT char* np_convert_case(const char* text, int mode, int* out_len) {
@@ -4921,6 +5939,145 @@ static void np_json_escape(const std::string& s, std::string& out) {
         }
     }
 }
+static void np_udl_split_words(const std::string& raw, bool split_commas, std::vector<std::string>& out) {
+    std::string cur;
+    for (char ch : raw) {
+        bool sep = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || (split_commas && ch == ','));
+        if (sep) {
+            if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        } else cur.push_back(ch);
+    }
+    if (!cur.empty()) out.push_back(cur);
+}
+static void np_udl_json_words(const NpJsonValue& v, std::vector<std::string>& out, bool split_commas) {
+    if (v.type == NpJsonValue::J_STR) {
+        np_udl_split_words(v.str, split_commas, out);
+    } else if (v.type == NpJsonValue::J_ARR) {
+        for (const auto& item : v.arr) {
+            if (item.type == NpJsonValue::J_STR) np_udl_split_words(item.str, split_commas, out);
+        }
+    }
+}
+static bool np_udl_json_bool(const std::unordered_map<std::string, NpJsonValue>& obj,
+                             const char* key, bool defval) {
+    auto it = obj.find(key);
+    if (it == obj.end()) return defval;
+    const NpJsonValue& v = it->second;
+    if (v.type == NpJsonValue::J_BOOL) return v.b;
+    if (v.type == NpJsonValue::J_NUM) return v.num != 0.0;
+    if (v.type == NpJsonValue::J_STR) {
+        std::string s = np_to_lower(np_udl_trim(v.str));
+        return s == "true" || s == "1" || s == "yes" || s == "on";
+    }
+    return defval;
+}
+static std::string np_udl_json_str(const std::unordered_map<std::string, NpJsonValue>& obj,
+                                   const char* key, const std::string& defval = "") {
+    auto it = obj.find(key);
+    if (it == obj.end() || it->second.type != NpJsonValue::J_STR) return defval;
+    return it->second.str;
+}
+static void np_udl_dedupe_keep(std::vector<std::string>& v) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    for (const auto& s : v) {
+        if (s.empty()) continue;
+        if (seen.insert(s).second) out.push_back(s);
+    }
+    v.swap(out);
+}
+EXPORT void np_udl_clear() {
+    g_udl_defs.clear();
+    g_udl_by_name.clear();
+}
+EXPORT int np_udl_register(const char* json) {
+    if (!json || !*json) return 0;
+    std::string src(json);
+    size_t i = 0;
+    np_json_skip_ws(src, i);
+    NpJsonValue root;
+    if (!np_json_parse_value(src, i, root) || root.type != NpJsonValue::J_OBJ) return 0;
+    np_json_skip_ws(src, i);
+    if (i != src.size()) return 0;
+    const auto& obj = root.obj;
+    auto it_name = obj.find("name");
+    if (it_name == obj.end() || it_name->second.type != NpJsonValue::J_STR) return 0;
+    std::string name = np_udl_trim(it_name->second.str);
+    if (name.empty()) return 0;
+    NpUdlDef def;
+    def.name = name;
+    def.display = "UDL: " + name;
+    def.case_sensitive = np_udl_json_bool(obj, "case_sensitive", false);
+    auto it_ext = obj.find("extensions");
+    if (it_ext == obj.end()) it_ext = obj.find("ext");
+    std::vector<std::string> exts;
+    if (it_ext != obj.end()) np_udl_json_words(it_ext->second, exts, true);
+    for (const auto& raw : exts) {
+        std::string e = np_to_lower(np_udl_trim(raw));
+        while (!e.empty() && (e[0] == '.' || e[0] == '*')) e.erase(0, 1);
+        if (!e.empty()) def.extensions.push_back(e);
+    }
+    np_udl_dedupe_keep(def.extensions);
+    auto load_words = [&](const char* key, std::vector<std::string>& words,
+                          std::unordered_set<std::string>& lookup) {
+        auto it = obj.find(key);
+        if (it == obj.end()) return;
+        std::vector<std::string> raw;
+        np_udl_json_words(it->second, raw, true);
+        for (const auto& w : raw) {
+            if (w.empty()) continue;
+            words.push_back(w);
+            lookup.insert(def.case_sensitive ? w : np_to_lower(w));
+        }
+    };
+    load_words("keywords", def.keyword_words, def.keywords_lookup);
+    load_words("types", def.type_words, def.types_lookup);
+    load_words("builtins", def.builtin_words, def.builtins_lookup);
+    std::vector<std::string> lcs;
+    auto it_lc = obj.find("line_comments");
+    if (it_lc != obj.end()) np_udl_json_words(it_lc->second, lcs, false);
+    else {
+        auto it_lc2 = obj.find("line_comment");
+        if (it_lc2 != obj.end()) np_udl_json_words(it_lc2->second, lcs, false);
+    }
+    for (const auto& s : lcs) {
+        std::string t = np_udl_trim(s);
+        if (!t.empty()) def.line_comments.push_back(t);
+    }
+    np_udl_dedupe_keep(def.line_comments);
+    def.block_start = np_udl_trim(np_udl_json_str(obj, "block_comment_start", ""));
+    def.block_end = np_udl_trim(np_udl_json_str(obj, "block_comment_end", ""));
+    if (def.block_start.empty() || def.block_end.empty()) {
+        def.block_start.clear();
+        def.block_end.clear();
+    }
+    std::vector<std::string> delims;
+    auto it_sd = obj.find("string_delimiters");
+    if (it_sd != obj.end()) np_udl_json_words(it_sd->second, delims, false);
+    else {
+        auto it_sd2 = obj.find("string_delimiter");
+        if (it_sd2 != obj.end()) np_udl_json_words(it_sd2->second, delims, false);
+    }
+    for (const auto& s : delims) if (!s.empty()) def.string_delimiters.push_back(s);
+    np_udl_dedupe_keep(def.string_delimiters);
+    def.escape_char = np_udl_json_str(obj, "escape_char", "\\");
+    def.highlight_numbers = np_udl_json_bool(obj, "numbers", true);
+    def.multiline_strings = np_udl_json_bool(obj, "multiline_strings", false);
+    def.fold_brackets = np_udl_json_bool(obj, "fold_brackets", true);
+    std::string low_name = np_to_lower(name);
+    auto existing = g_udl_by_name.find(low_name);
+    if (existing != g_udl_by_name.end()) {
+        size_t idx = (size_t)existing->second;
+        def.id = g_udl_defs[idx].id;
+        g_udl_defs[idx] = def;
+        return def.id;
+    }
+    def.id = (int)g_udl_defs.size() + 1;
+    g_udl_defs.push_back(def);
+    g_udl_by_name[low_name] = (int)g_udl_defs.size() - 1;
+    return def.id;
+}
+
 struct NpMacroOp {
     int type;
     std::string index;
@@ -4958,13 +6115,18 @@ static std::string np_macro_ops_to_json(const std::vector<NpMacroOp>& ops) {
     return out;
 }
 
-static std::vector<NpMacroOp> np_macro_ops_from_json(const std::string& json) {
+static std::vector<NpMacroOp> np_macro_ops_from_json(const std::string& json, bool* ok = nullptr) {
     std::vector<NpMacroOp> ops;
+    if (ok) *ok = false;
     NpJsonValue root;
     size_t i = 0;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\n' || json[i] == '\r')) i++;
     if (!np_json_parse_value(json, i, root) || root.type != NpJsonValue::J_OBJ) return ops;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\n' || json[i] == '\r')) i++;
+    if (i != json.size()) return ops;
     auto it_ops = root.obj.find("ops");
     if (it_ops == root.obj.end() || it_ops->second.type != NpJsonValue::J_ARR) return ops;
+    if (ok) *ok = true;
     for (const auto& item : it_ops->second.arr) {
         if (item.type != NpJsonValue::J_OBJ) continue;
         auto get_str = [&](const char* key) -> std::string {
@@ -5208,11 +6370,18 @@ EXPORT char* np_macro_to_json(void* handle, int* out_len) {
     return r;
 }
 
-EXPORT void np_macro_from_json(void* handle, const char* json) {
-    if (!handle || !json) return;
+EXPORT int np_macro_from_json(void* handle, const char* json) {
+    if (!handle || !json) return 0;
     auto* rec = (NpMacroRecorder*)handle;
-    rec->ops = np_macro_ops_from_json(json);
+    bool ok = false;
+    std::vector<NpMacroOp> ops = np_macro_ops_from_json(json, &ok);
+    if (!ok) {
+        rec->ops.clear();
+        return 0;
+    }
+    rec->ops = std::move(ops);
     np_macro_compress_ops(rec->ops);
+    return 1;
 }
 
 EXPORT char* np_macro_play(void* handle, const char* text, int repeat_count,
@@ -5242,10 +6411,6 @@ EXPORT char* np_macro_play(void* handle, const char* text, int repeat_count,
     if (out_has_sel) *out_has_sel = res.has_sel ? 1 : 0;
     return r;
 }
-
-/* =====================================================================
- * Autocomplete (input suggestions) & matching bracket lookup
- * ===================================================================== */
 
 static const std::unordered_set<std::string_view>& np_kw_php() {
     static const std::unordered_set<std::string_view> s = {
@@ -5361,7 +6526,7 @@ static const std::unordered_set<std::string_view>& np_kw_cmake() {
         "link_libraries","enable_testing","enable_language","enable_language_features",
         "cmake_parse_arguments","cmake_policy","cmake_host_system_information",
         "remove_definitions","aux_source_directory","block","endblock","separate_arguments",
-        "set_tests_properties","set_target_properties","ctest_test","build_command",
+        "set_tests_properties","ctest_test","build_command",
         "include_guard","define_property","variable_watch","site_name"
     };
     return s;
@@ -5597,15 +6762,24 @@ EXPORT char* np_autocomplete(const char* text, const char* filename, const char*
     if (prefix.empty() || prefix.size() > 64) return nullptr;
     std::string prefix_low = np_to_lower(prefix);
 
-    NpLangId lang = np_detect_lang(filename ? filename : "", forced_lang ? forced_lang : "");
+    std::string ac_fn = filename ? filename : "";
+    std::string ac_fl = forced_lang ? forced_lang : "";
+    NpLangId lang = np_detect_lang(ac_fn, ac_fl);
+    const NpUdlDef* ac_udl = np_udl_resolve(ac_fn, ac_fl);
 
     std::unordered_set<std::string> kwset;
-    for (auto* setp : np_lang_kw_sets(lang)) {
-        for (auto sv : *setp) {
-            std::string w(sv);
-            if (!np_istarts_with_ci(w, prefix_low)) continue;
-            if (w.size() == prefix.size() && np_to_lower(w) == prefix_low) continue;
-            kwset.insert(std::move(w));
+    auto add_kw_candidate = [&](const std::string& w) {
+        if (w.empty() || !np_istarts_with_ci(w, prefix_low)) return;
+        if (w.size() == prefix.size() && np_to_lower(w) == prefix_low) return;
+        kwset.insert(w);
+    };
+    if (ac_udl) {
+        for (const auto& w : ac_udl->keyword_words) add_kw_candidate(w);
+        for (const auto& w : ac_udl->type_words) add_kw_candidate(w);
+        for (const auto& w : ac_udl->builtin_words) add_kw_candidate(w);
+    } else {
+        for (auto* setp : np_lang_kw_sets(lang)) {
+            for (auto sv : *setp) add_kw_candidate(std::string(sv));
         }
     }
 
@@ -5618,7 +6792,7 @@ EXPORT char* np_autocomplete(const char* text, const char* filename, const char*
         if (!np_is_ident_char(c)) { i++; continue; }
         size_t s = i;
         while (i < n && np_is_ident_char((unsigned char)src[i])) i++;
-        if (!np_is_ident_start(c)) continue;   /* pure number token */
+        if (!np_is_ident_start(c)) continue;
         size_t len = i - s;
         if (len < 1 || len > 64) continue;
         std::string w = src.substr(s, len);
@@ -5653,13 +6827,7 @@ EXPORT char* np_autocomplete(const char* text, const char* filename, const char*
         cd.exact = (w.compare(0, prefix.size(), prefix) == 0);
         cands.push_back(std::move(cd));
     }
-    std::sort(cands.begin(), cands.end(), [](const NpAcCand& a, const NpAcCand& b) {
-        if (a.exact != b.exact) return a.exact > b.exact;
-        if (a.kw != b.kw) return a.kw > b.kw;
-        if (a.freq != b.freq) return a.freq > b.freq;
-        if (a.w.size() != b.w.size()) return a.w.size() < b.w.size();
-        return a.w < b.w;
-    });
+    sort_ac_candidates(cands);
     int limit = max_results <= 0 ? 60 : (max_results > 300 ? 300 : max_results);
     if ((int)cands.size() > limit) cands.resize((size_t)limit);
     if (cands.empty()) return nullptr;
@@ -5671,6 +6839,129 @@ EXPORT char* np_autocomplete(const char* text, const char* filename, const char*
     }
     if (out_count) *out_count = (int)cands.size();
     return dup_string(out, nullptr);
+}
+
+struct NpAutoSession {
+    std::string prefix;
+    std::string prefix_low;
+    std::string carry;
+    std::unordered_set<std::string> kwset;
+    std::unordered_map<std::string, int> freq;
+};
+
+static void np_auto_process_token(NpAutoSession* s, const std::string& w) {
+    if (w.empty() || w.size() > 64) return;
+    if (!np_is_ident_start((unsigned char)w[0])) return;
+    if (!np_istarts_with_ci(w, s->prefix_low)) return;
+    if (w.size() == s->prefix.size()) {
+        bool same = true;
+        std::string wl = np_to_lower(w);
+        if (wl != s->prefix_low) same = false;
+        if (same) return;
+    }
+    s->freq[w]++;
+}
+
+EXPORT void* np_auto_session_create(const char* prefix, const char* filename, const char* forced_lang) {
+    if (!prefix || !*prefix) return nullptr;
+    std::string p(prefix);
+    if (p.size() > 64) return nullptr;
+    NpAutoSession* s = new NpAutoSession();
+    s->prefix = p;
+    s->prefix_low = np_to_lower(p);
+    std::string ac_fn = filename ? filename : "";
+    std::string ac_fl = forced_lang ? forced_lang : "";
+    NpLangId lang = np_detect_lang(ac_fn, ac_fl);
+    const NpUdlDef* ac_udl = np_udl_resolve(ac_fn, ac_fl);
+    auto add_kw_candidate2 = [&](const std::string& w) {
+        if (w.empty() || !np_istarts_with_ci(w, s->prefix_low)) return;
+        if (w.size() == s->prefix.size() && np_to_lower(w) == s->prefix_low) return;
+        s->kwset.insert(w);
+    };
+    if (ac_udl) {
+        for (const auto& w : ac_udl->keyword_words) add_kw_candidate2(w);
+        for (const auto& w : ac_udl->type_words) add_kw_candidate2(w);
+        for (const auto& w : ac_udl->builtin_words) add_kw_candidate2(w);
+    } else {
+        for (auto* setp : np_lang_kw_sets(lang)) {
+            for (auto sv : *setp) add_kw_candidate2(std::string(sv));
+        }
+    }
+    s->freq.reserve(256);
+    return (void*)s;
+}
+
+EXPORT void np_auto_session_feed(void* handle, const char* text) {
+    if (!handle || !text) return;
+    NpAutoSession* s = (NpAutoSession*)handle;
+    std::string data = s->carry + text;
+    s->carry.clear();
+    size_t n = data.size();
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)data[i];
+        if (!np_is_ident_char(c)) {
+            i++;
+            continue;
+        }
+        size_t st = i;
+        while (i < n && np_is_ident_char((unsigned char)data[i])) i++;
+        if (i == n) {
+            size_t clen = n - st;
+            if (clen <= 64) s->carry = data.substr(st);
+            else s->carry.assign(65, 'a');
+            break;
+        }
+        size_t len = i - st;
+        if (len < 1 || len > 64) continue;
+        np_auto_process_token(s, data.substr(st, len));
+    }
+}
+
+EXPORT char* np_auto_session_finish(void* handle, int max_results, int* out_count) {
+    if (out_count) *out_count = 0;
+    if (!handle) return nullptr;
+    NpAutoSession* s = (NpAutoSession*)handle;
+    if (!s->carry.empty()) {
+        if (s->carry.size() <= 64) np_auto_process_token(s, s->carry);
+        s->carry.clear();
+    }
+    struct NpAcCand2 { std::string w; int kw; int freq; bool exact; };
+    std::vector<NpAcCand2> cands;
+    cands.reserve(s->freq.size() + s->kwset.size());
+    for (auto& kv : s->freq) {
+        NpAcCand2 cd;
+        cd.w = kv.first;
+        cd.freq = kv.second;
+        cd.kw = s->kwset.count(kv.first) ? 1 : 0;
+        cd.exact = (cd.w.compare(0, s->prefix.size(), s->prefix) == 0);
+        cands.push_back(std::move(cd));
+    }
+    for (auto& w : s->kwset) {
+        if (s->freq.find(w) != s->freq.end()) continue;
+        NpAcCand2 cd;
+        cd.w = w;
+        cd.freq = 0;
+        cd.kw = 1;
+        cd.exact = (w.compare(0, s->prefix.size(), s->prefix) == 0);
+        cands.push_back(std::move(cd));
+    }
+    sort_ac_candidates(cands);
+    int limit = max_results <= 0 ? 60 : (max_results > 300 ? 300 : max_results);
+    if ((int)cands.size() > limit) cands.resize((size_t)limit);
+    if (cands.empty()) return nullptr;
+    std::string out;
+    for (size_t k = 0; k < cands.size(); k++) {
+        if (k) out += '\n';
+        out += cands[k].w;
+    }
+    if (out_count) *out_count = (int)cands.size();
+    return dup_string(out, nullptr);
+}
+
+EXPORT void np_auto_session_destroy(void* handle) {
+    if (!handle) return;
+    delete (NpAutoSession*)handle;
 }
 
 EXPORT int* np_find_matching_bracket(const char* text, int cursor_pos, int* out_count) {
@@ -7670,4 +8961,611 @@ EXPORT char* np_markdown_to_html(const char* text, int* out_len) {
     np_md_extract_refs(lines, ctx);
     std::string html = np_md_render_blocks(lines, 0, lines.size(), ctx, 0);
     return dup_string(html, out_len);
+}
+
+/* ===================== Native binary editor engine ===================== */
+
+struct NpBinaryOp {
+    int type = 0;                 /* 0 = byte edit, 1 = insert, 2 = delete, 3 = replace all */
+    int64_t offset = 0;
+    std::vector<unsigned char> old_data;
+    std::vector<unsigned char> new_data;
+};
+
+struct NpBinaryBuffer {
+    std::vector<unsigned char> data;
+    std::vector<NpBinaryOp> undo_stack;
+    std::vector<NpBinaryOp> redo_stack;
+    int64_t sel_offset = 0;
+    int sel_nibble = 0;
+    int active_col = 0;           /* 0 = hex, 1 = ascii */
+    bool modified = false;
+    std::string path;
+};
+
+static bool np_bin_read_file(const char* path, std::vector<unsigned char>& out) {
+    if (!path) return false;
+    std::ifstream file;
+#ifdef _WIN32
+    try {
+        file.open(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    } catch (...) { return false; }
+#else
+    file.open(path, std::ios::binary | std::ios::ate);
+#endif
+    if (!file) return false;
+    std::streamoff size = file.tellg();
+    if (size < 0) return false;
+    file.seekg(0, std::ios::beg);
+    try {
+        out.resize((size_t)size);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    if (size > 0 && !file.read((char*)out.data(), (std::streamsize)size)) return false;
+    return true;
+}
+
+static bool np_bin_write_file(const char* path, const std::vector<unsigned char>& data) {
+    if (!path) return false;
+    std::ofstream file;
+#ifdef _WIN32
+    try {
+        file.open(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+    } catch (...) { return false; }
+#else
+    file.open(path, std::ios::binary | std::ios::trunc);
+#endif
+    if (!file) return false;
+    if (!data.empty()) file.write((const char*)data.data(), (std::streamsize)data.size());
+    return file.good();
+}
+
+static bool np_bin_set_byte_impl(NpBinaryBuffer* b, int64_t off, int value, bool coalesce) {
+    if (!b || off < 0 || off >= (int64_t)b->data.size()) return false;
+    unsigned char newv = (unsigned char)(value & 0xFF);
+    unsigned char old = b->data[(size_t)off];
+    if (old == newv) return false;
+    b->data[(size_t)off] = newv;
+    if (!b->undo_stack.empty()) {
+        NpBinaryOp& top = b->undo_stack.back();
+        if (top.type == 1 && top.offset == off && top.new_data.size() == 1) {
+            top.new_data[0] = newv;
+        } else if (coalesce && top.type == 0 && top.offset == off && top.new_data.size() == 1) {
+            top.new_data[0] = newv;
+        } else {
+            NpBinaryOp op;
+            op.type = 0;
+            op.offset = off;
+            op.old_data.push_back(old);
+            op.new_data.push_back(newv);
+            b->undo_stack.push_back(std::move(op));
+        }
+    } else {
+        NpBinaryOp op;
+        op.type = 0;
+        op.offset = off;
+        op.old_data.push_back(old);
+        op.new_data.push_back(newv);
+        b->undo_stack.push_back(std::move(op));
+    }
+    b->redo_stack.clear();
+    b->modified = true;
+    return true;
+}
+
+EXPORT void* np_bin_create() {
+    try {
+        return (void*)new NpBinaryBuffer();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+EXPORT void np_bin_destroy(void* handle) {
+    delete (NpBinaryBuffer*)handle;
+}
+
+EXPORT int np_bin_load(void* handle, const char* path) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b || !path) return 0;
+    std::vector<unsigned char> data;
+    if (!np_bin_read_file(path, data)) return 0;
+    b->data = std::move(data);
+    b->undo_stack.clear();
+    b->redo_stack.clear();
+    b->sel_offset = 0;
+    b->sel_nibble = 0;
+    b->active_col = 0;
+    b->modified = false;
+    b->path = path;
+    return 1;
+}
+
+EXPORT int np_bin_save(void* handle, const char* path) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b || !path) return 0;
+    if (!np_bin_write_file(path, b->data)) return 0;
+    b->path = path;
+    b->undo_stack.clear();
+    b->redo_stack.clear();
+    b->modified = false;
+    return 1;
+}
+
+EXPORT int64_t np_bin_size(void* handle) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    return b ? (int64_t)b->data.size() : 0;
+}
+
+EXPORT int np_bin_get_byte(void* handle, int64_t offset) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b || offset < 0 || offset >= (int64_t)b->data.size()) return -1;
+    return (int)b->data[(size_t)offset];
+}
+
+EXPORT char* np_bin_get_data(void* handle, int* out_len) {
+    if (out_len) *out_len = 0;
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b) return nullptr;
+    std::string s;
+    try {
+        s.assign((const char*)b->data.data(), b->data.size());
+    } catch (...) {
+        return nullptr;
+    }
+    return dup_string(s, out_len);
+}
+
+EXPORT int np_bin_set_byte(void* handle, int64_t offset, int value) {
+    return np_bin_set_byte_impl((NpBinaryBuffer*)handle, offset, value, false) ? 1 : 0;
+}
+
+EXPORT void np_bin_set_cursor(void* handle, int64_t offset, int nibble, int col) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b) return;
+    int64_t sz = (int64_t)b->data.size();
+    if (offset < 0) offset = 0;
+    if (offset > sz) offset = sz;
+    b->sel_offset = offset;
+    b->sel_nibble = nibble ? 1 : 0;
+    b->active_col = col ? 1 : 0;
+}
+
+EXPORT void np_bin_get_state(void* handle, int64_t* out_size, int64_t* out_offset,
+                             int* out_nibble, int* out_col, int* out_modified,
+                             int* out_undo, int* out_redo) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b) {
+        if (out_size) *out_size = 0;
+        if (out_offset) *out_offset = 0;
+        if (out_nibble) *out_nibble = 0;
+        if (out_col) *out_col = 0;
+        if (out_modified) *out_modified = 0;
+        if (out_undo) *out_undo = 0;
+        if (out_redo) *out_redo = 0;
+        return;
+    }
+    if (out_size) *out_size = (int64_t)b->data.size();
+    if (out_offset) *out_offset = b->sel_offset;
+    if (out_nibble) *out_nibble = b->sel_nibble;
+    if (out_col) *out_col = b->active_col;
+    if (out_modified) *out_modified = b->modified ? 1 : 0;
+    if (out_undo) *out_undo = (int)b->undo_stack.size();
+    if (out_redo) *out_redo = (int)b->redo_stack.size();
+}
+
+EXPORT int np_bin_input_hex(void* handle, int digit) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b || digit < 0 || digit > 15) return 0;
+    int64_t off = b->sel_offset;
+    int64_t sz = (int64_t)b->data.size();
+    if (off < 0) off = 0;
+    if (off > sz) off = sz;
+    if (off >= sz) {
+        try {
+            b->data.push_back(0);
+        } catch (...) {
+            return 0;
+        }
+        NpBinaryOp op;
+        op.type = 1;
+        op.offset = off;
+        op.new_data.push_back(0);
+        b->undo_stack.push_back(std::move(op));
+        b->redo_stack.clear();
+        b->modified = true;
+        b->sel_offset = off;
+        b->sel_nibble = 0;
+    }
+    unsigned char old = b->data[(size_t)off];
+    if (b->sel_nibble == 0) {
+        unsigned char nv = (unsigned char)((old & 0x0F) | ((digit & 0x0F) << 4));
+        np_bin_set_byte_impl(b, off, nv, false);
+        b->sel_nibble = 1;
+    } else {
+        unsigned char nv = (unsigned char)((old & 0xF0) | (digit & 0x0F));
+        np_bin_set_byte_impl(b, off, nv, true);
+        b->sel_nibble = 0;
+        int64_t next = off + 1;
+        int64_t newsz = (int64_t)b->data.size();
+        if (next > newsz) next = newsz;
+        b->sel_offset = next;
+    }
+    return 1;
+}
+
+EXPORT int np_bin_input_ascii(void* handle, int ch) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b) return 0;
+    int64_t off = b->sel_offset;
+    int64_t sz = (int64_t)b->data.size();
+    if (off < 0) off = 0;
+    if (off > sz) off = sz;
+    unsigned char val = (unsigned char)(ch & 0xFF);
+    if (off >= sz) {
+        try {
+            b->data.push_back(val);
+        } catch (...) {
+            return 0;
+        }
+        NpBinaryOp op;
+        op.type = 1;
+        op.offset = off;
+        op.new_data.push_back(val);
+        b->undo_stack.push_back(std::move(op));
+        b->redo_stack.clear();
+        b->modified = true;
+    } else {
+        np_bin_set_byte_impl(b, off, val, false);
+    }
+    b->sel_nibble = 0;
+    int64_t newsz = (int64_t)b->data.size();
+    b->sel_offset = std::min(off + 1, newsz);
+    return 1;
+}
+
+EXPORT int np_bin_insert_byte(void* handle) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b) return 0;
+    int64_t off = b->sel_offset;
+    int64_t sz = (int64_t)b->data.size();
+    if (off < 0) off = 0;
+    if (off > sz) off = sz;
+    try {
+        b->data.insert(b->data.begin() + (std::ptrdiff_t)off, (unsigned char)0);
+    } catch (...) {
+        return 0;
+    }
+    NpBinaryOp op;
+    op.type = 1;
+    op.offset = off;
+    op.new_data.push_back(0);
+    b->undo_stack.push_back(std::move(op));
+    b->redo_stack.clear();
+    b->sel_offset = off;
+    b->sel_nibble = 0;
+    b->modified = true;
+    return 1;
+}
+
+EXPORT int np_bin_delete_byte(void* handle) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b || b->data.empty()) return 0;
+    int64_t off = b->sel_offset;
+    int64_t sz = (int64_t)b->data.size();
+    if (off < 0) off = 0;
+    if (off >= sz) off = sz - 1;
+    unsigned char removed = b->data[(size_t)off];
+    try {
+        b->data.erase(b->data.begin() + (std::ptrdiff_t)off);
+    } catch (...) {
+        return 0;
+    }
+    NpBinaryOp op;
+    op.type = 2;
+    op.offset = off;
+    op.old_data.push_back(removed);
+    b->undo_stack.push_back(std::move(op));
+    b->redo_stack.clear();
+    int64_t newsz = (int64_t)b->data.size();
+    b->sel_offset = std::min(off, newsz);
+    b->sel_nibble = 0;
+    b->modified = true;
+    return 1;
+}
+
+EXPORT int np_bin_undo(void* handle) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b || b->undo_stack.empty()) return 0;
+    NpBinaryOp op = b->undo_stack.back();
+    b->undo_stack.pop_back();
+    int64_t sz = (int64_t)b->data.size();
+    try {
+        if (op.type == 0) {
+            if (op.offset >= 0 && op.offset < sz && !op.old_data.empty()) {
+                b->data[(size_t)op.offset] = op.old_data[0];
+            }
+        } else if (op.type == 1) {
+            int64_t count = (int64_t)op.new_data.size();
+            if (op.offset >= 0 && op.offset <= sz) {
+                int64_t end = std::min(op.offset + count, sz);
+                if (end > op.offset) {
+                    b->data.erase(b->data.begin() + (std::ptrdiff_t)op.offset,
+                                  b->data.begin() + (std::ptrdiff_t)end);
+                }
+            }
+        } else if (op.type == 2) {
+            if (op.offset >= 0 && op.offset <= (int64_t)b->data.size()) {
+                b->data.insert(b->data.begin() + (std::ptrdiff_t)op.offset,
+                               op.old_data.begin(), op.old_data.end());
+            }
+        } else if (op.type == 3) {
+            b->data = op.old_data;
+        }
+    } catch (...) {
+        return 0;
+    }
+    b->redo_stack.push_back(std::move(op));
+    b->sel_offset = std::min(std::max<int64_t>(0, b->sel_offset), (int64_t)b->data.size());
+    b->sel_nibble = 0;
+    b->modified = !b->undo_stack.empty();
+    return 1;
+}
+
+EXPORT int np_bin_redo(void* handle) {
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b || b->redo_stack.empty()) return 0;
+    NpBinaryOp op = b->redo_stack.back();
+    b->redo_stack.pop_back();
+    int64_t sz = (int64_t)b->data.size();
+    try {
+        if (op.type == 0) {
+            if (op.offset >= 0 && op.offset < sz && !op.new_data.empty()) {
+                b->data[(size_t)op.offset] = op.new_data[0];
+            }
+        } else if (op.type == 1) {
+            if (op.offset >= 0 && op.offset <= (int64_t)b->data.size()) {
+                b->data.insert(b->data.begin() + (std::ptrdiff_t)op.offset,
+                               op.new_data.begin(), op.new_data.end());
+            }
+        } else if (op.type == 2) {
+            int64_t count = (int64_t)op.old_data.size();
+            if (op.offset >= 0 && op.offset <= sz) {
+                int64_t end = std::min(op.offset + count, sz);
+                if (end > op.offset) {
+                    b->data.erase(b->data.begin() + (std::ptrdiff_t)op.offset,
+                                  b->data.begin() + (std::ptrdiff_t)end);
+                }
+            }
+        } else if (op.type == 3) {
+            b->data = op.new_data;
+        }
+    } catch (...) {
+        return 0;
+    }
+    b->sel_offset = std::min(std::max<int64_t>(0, b->sel_offset), (int64_t)b->data.size());
+    b->sel_nibble = 0;
+    b->undo_stack.push_back(std::move(op));
+    b->modified = true;
+    return 1;
+}
+
+EXPORT char* np_bin_render_rows(void* handle, int start_row, int row_count, int bytes_per_row, int* out_len) {
+    if (out_len) *out_len = 0;
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b || bytes_per_row <= 0 || bytes_per_row > 64) return nullptr;
+    if (start_row < 0) start_row = 0;
+    if (row_count < 0) row_count = 0;
+    if (row_count > 1000) row_count = 1000;
+    static const char* HEX = "0123456789ABCDEF";
+    std::string out = "[";
+    bool first_row = true;
+    int64_t size = (int64_t)b->data.size();
+    for (int r = 0; r < row_count; r++) {
+        int64_t row = (int64_t)start_row + r;
+        int64_t base = row * (int64_t)bytes_per_row;
+        if (base > size) break;
+        if (!first_row) out += ",";
+        first_row = false;
+        std::string hexs, asciis;
+        hexs.reserve((size_t)bytes_per_row * 3);
+        asciis.reserve((size_t)bytes_per_row);
+        for (int i = 0; i < bytes_per_row; i++) {
+            int64_t off = base + i;
+            if (off >= size) break;
+            if (i) {
+                hexs += ' ';
+                if (bytes_per_row == 16 && i == 8) hexs += ' ';
+            }
+            unsigned char v = b->data[(size_t)off];
+            hexs += HEX[v >> 4];
+            hexs += HEX[v & 15];
+            asciis += (v >= 32 && v <= 126) ? (char)v : '.';
+        }
+        out += "[" + std::to_string(base) + ",\"";
+        out += np_json_escape(hexs);
+        out += "\",\"";
+        out += np_json_escape(asciis);
+        out += "\"]";
+    }
+    out += "]";
+    return dup_string(out, out_len);
+}
+
+static bool np_parse_hex_bytes(const char* s, int len, std::vector<unsigned char>& out, bool allow_empty) {
+    out.clear();
+    if (!s) return false;
+    if (len < 0) len = (int)strlen(s);
+    int hi = -1;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == '_') continue;
+        int nib = -1;
+        if (c >= '0' && c <= '9') nib = c - '0';
+        else if (c >= 'a' && c <= 'f') nib = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') nib = c - 'A' + 10;
+        else return false;
+        if (hi < 0) hi = nib;
+        else {
+            out.push_back((unsigned char)((hi << 4) | nib));
+            hi = -1;
+        }
+    }
+    if (hi >= 0) return false;
+    return allow_empty || !out.empty();
+}
+
+static bool np_bin_prepare_pattern(const char* query, int qlen, int mode,
+                                   std::vector<unsigned char>& out, bool allow_empty) {
+    out.clear();
+    if (!query) return false;
+    if (qlen < 0) qlen = (int)strlen(query);
+    if (mode == 0) return np_parse_hex_bytes(query, qlen, out, allow_empty);
+    out.assign((const unsigned char*)query, (const unsigned char*)query + qlen);
+    return allow_empty || !out.empty();
+}
+
+static bool np_bin_match_at(const std::vector<unsigned char>& data, size_t pos,
+                            const std::vector<unsigned char>& pat, bool ci) {
+    if (pos + pat.size() > data.size()) return false;
+    if (!ci) return memcmp(data.data() + pos, pat.data(), pat.size()) == 0;
+    for (size_t i = 0; i < pat.size(); i++) {
+        unsigned char a = data[pos + i];
+        unsigned char b = pat[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+EXPORT char* np_bin_find_all(void* handle, const char* query, int query_len,
+                             int mode, int match_case, int* out_len) {
+    if (out_len) *out_len = 0;
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b) return nullptr;
+    std::vector<unsigned char> pat;
+    if (!np_bin_prepare_pattern(query, query_len, mode, pat, false)) {
+        std::string err = "{\"ok\":false,\"error\":\"invalid pattern\",\"length\":0,\"matches\":[]}";
+        return dup_string(err, out_len);
+    }
+    std::vector<int64_t> matches;
+    if (!pat.empty()) {
+        size_t pos = 0;
+        size_t n = b->data.size();
+        bool ci = (mode == 1 && !match_case);
+        while (pos + pat.size() <= n) {
+            if (np_bin_match_at(b->data, pos, pat, ci)) {
+                matches.push_back((int64_t)pos);
+                if (matches.size() >= 100000) break;
+                pos += pat.size();
+            } else {
+                pos++;
+            }
+        }
+    }
+    std::string out = "{\"ok\":true,\"length\":" + std::to_string(pat.size()) + ",\"matches\":[";
+    for (size_t i = 0; i < matches.size(); i++) {
+        if (i) out += ',';
+        out += std::to_string(matches[i]);
+    }
+    out += "]}";
+    return dup_string(out, out_len);
+}
+
+EXPORT int np_bin_replace_all(void* handle, const char* query, int query_len,
+                              const char* replacement, int repl_len,
+                              int mode, int match_case, int* out_count) {
+    if (out_count) *out_count = -1;
+    NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
+    if (!b) return 0;
+    std::vector<unsigned char> pat, rep;
+    if (!np_bin_prepare_pattern(query, query_len, mode, pat, false)) return 0;
+    if (!np_bin_prepare_pattern(replacement ? replacement : "", repl_len, mode, rep, true)) return 0;
+    if (pat.empty()) {
+        if (out_count) *out_count = 0;
+        return 1;
+    }
+    try {
+        std::vector<unsigned char> newdata;
+        newdata.reserve(b->data.size());
+        size_t pos = 0, last = 0, n = b->data.size();
+        bool ci = (mode == 1 && !match_case);
+        int count = 0;
+        int64_t first_off = -1;
+        while (pos + pat.size() <= n) {
+            if (np_bin_match_at(b->data, pos, pat, ci)) {
+                newdata.insert(newdata.end(), b->data.begin() + (std::ptrdiff_t)last,
+                               b->data.begin() + (std::ptrdiff_t)pos);
+                newdata.insert(newdata.end(), rep.begin(), rep.end());
+                if (first_off < 0) first_off = (int64_t)pos;
+                count++;
+                pos += pat.size();
+                last = pos;
+            } else {
+                pos++;
+            }
+        }
+        if (count == 0) {
+            if (out_count) *out_count = 0;
+            return 1;
+        }
+        newdata.insert(newdata.end(), b->data.begin() + (std::ptrdiff_t)last, b->data.end());
+        NpBinaryOp op;
+        op.type = 3;
+        op.offset = first_off;
+        op.old_data = std::move(b->data);
+        op.new_data = std::move(newdata);
+        b->data = op.new_data;
+        b->undo_stack.push_back(std::move(op));
+        b->redo_stack.clear();
+        b->sel_offset = std::min(std::max<int64_t>(0, first_off), (int64_t)b->data.size());
+        b->sel_nibble = 0;
+        b->modified = true;
+        if (out_count) *out_count = count;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+EXPORT int np_is_binary_file(const char* path) {
+    if (!path) return 0;
+    std::ifstream file;
+#ifdef _WIN32
+    try {
+        file.open(std::filesystem::u8path(path), std::ios::binary);
+    } catch (...) { return 0; }
+#else
+    file.open(path, std::ios::binary);
+#endif
+    if (!file) return 0;
+    char buf[8192];
+    file.read(buf, sizeof(buf));
+    std::streamsize n = file.gcount();
+    if (n <= 0) return 0;
+    const unsigned char* u = (const unsigned char*)buf;
+    if (n >= 2 && ((u[0] == 0xFF && u[1] == 0xFE) || (u[0] == 0xFE && u[1] == 0xFF))) return 0;
+    const char* dot = strrchr(path, '.');
+    if (dot) {
+        std::string ext(dot);
+        for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+        static const std::unordered_set<std::string> exts = {
+            ".bin", ".dat", ".exe", ".dll", ".sys", ".obj", ".o", ".lib", ".a", ".so",
+            ".dylib", ".class", ".pyc", ".pyo", ".wasm", ".zip", ".7z", ".rar", ".gz",
+            ".tar", ".bz2", ".xz", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico",
+            ".webp", ".tif", ".tiff", ".pdf", ".docx", ".xlsx", ".pptx", ".mp3",
+            ".wav", ".flac", ".ogg", ".mp4", ".mkv", ".avi", ".mov", ".ttf", ".otf",
+            ".woff", ".woff2", ".db", ".sqlite", ".sqlite3", ".lnk", ".res", ".pdb"
+        };
+        if (exts.find(ext) != exts.end()) return 1;
+    }
+    if (memchr(buf, 0, (size_t)n) != nullptr) return 1;
+    int controls = 0;
+    for (std::streamsize i = 0; i < n; i++) {
+        unsigned char c = u[i];
+        if (c < 32 && c != 9 && c != 10 && c != 12 && c != 13) controls++;
+    }
+    return ((double)controls / (double)n) > 0.10 ? 1 : 0;
 }

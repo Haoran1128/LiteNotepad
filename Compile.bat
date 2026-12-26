@@ -8,7 +8,7 @@ if exist "%SDKINC%\ucrt" (
   set "INCLUDE=%INCLUDE%;%SDKINC%\ucrt;%SDKINC%\shared;%SDKINC%\um;%SDKINC%\winrt"
   set "LIB=%LIB%;%SDKLIB%\ucrt\x64;%SDKLIB%\um\x64"
 )
-cl.exe /LD /EHsc /std:c++17 /utf-8 /O2 /nologo notepad_core.cpp /link ole32.lib oleaut32.lib /OUT:notepad_core.dll
+cl.exe /LD /EHsc /std:c++17 /utf-8 /O2 /nologo notepad_core.cpp /link ole32.lib oleaut32.lib shell32.lib /OUT:notepad_core.dll
 if errorlevel 1 exit /b 1
 del /q notepad_core.obj notepad_core.exp notepad_core.lib 2>nul
 set "PY=C:\Users\Haoran\AppData\Local\Programs\Python\Python313\python.exe"
