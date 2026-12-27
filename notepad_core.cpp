@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <map>
+#include <mutex>
 #include <string_view>
 
 namespace fs = std::filesystem;
@@ -8983,6 +8984,9 @@ struct NpBinaryBuffer {
     std::string path;
 };
 
+static std::mutex g_np_bin_live_mutex;
+static std::unordered_set<void*> g_np_bin_live_handles;
+
 static bool np_bin_read_file(const char* path, std::vector<unsigned char>& out) {
     if (!path) return false;
     std::ifstream file;
@@ -9055,14 +9059,27 @@ static bool np_bin_set_byte_impl(NpBinaryBuffer* b, int64_t off, int value, bool
 }
 
 EXPORT void* np_bin_create() {
+    NpBinaryBuffer* buffer = nullptr;
     try {
-        return (void*)new NpBinaryBuffer();
+        buffer = new NpBinaryBuffer();
     } catch (...) {
         return nullptr;
     }
+    std::lock_guard<std::mutex> lock(g_np_bin_live_mutex);
+    g_np_bin_live_handles.insert((void*)buffer);
+    return (void*)buffer;
 }
 
+/* Handles are owned by a single caller. Destroying an unknown or already
+   destroyed handle is a safe no-op (idempotent). */
 EXPORT void np_bin_destroy(void* handle) {
+    if (!handle) return;
+    {
+        std::lock_guard<std::mutex> lock(g_np_bin_live_mutex);
+        auto it = g_np_bin_live_handles.find(handle);
+        if (it == g_np_bin_live_handles.end()) return;
+        g_np_bin_live_handles.erase(it);
+    }
     delete (NpBinaryBuffer*)handle;
 }
 
@@ -9351,6 +9368,9 @@ EXPORT int np_bin_redo(void* handle) {
     return 1;
 }
 
+/* Rows whose base offset is at or beyond EOF are omitted; a render request
+   entirely past/at EOF (including an empty buffer) yields "[]". Callers that
+   need an empty display row must synthesize it. */
 EXPORT char* np_bin_render_rows(void* handle, int start_row, int row_count, int bytes_per_row, int* out_len) {
     if (out_len) *out_len = 0;
     NpBinaryBuffer* b = (NpBinaryBuffer*)handle;
@@ -9365,7 +9385,7 @@ EXPORT char* np_bin_render_rows(void* handle, int start_row, int row_count, int 
     for (int r = 0; r < row_count; r++) {
         int64_t row = (int64_t)start_row + r;
         int64_t base = row * (int64_t)bytes_per_row;
-        if (base > size) break;
+        if (base >= size) break;
         if (!first_row) out += ",";
         first_row = false;
         std::string hexs, asciis;
