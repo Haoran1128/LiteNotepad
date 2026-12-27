@@ -1,0 +1,3 @@
+#include <winresrc.h>
+101 RCDATA "payload.7z"
+1 ICON "Icon.ico"

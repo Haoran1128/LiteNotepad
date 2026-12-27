@@ -899,6 +899,8 @@ class NotepadCore:
             return None
 
     def binary_destroy(self, handle):
+        # Handles have a single owner; the native destroy is idempotent, so a
+        # repeated call with the same handle is a safe no-op.
         if handle:
             try:
                 self.lib.np_bin_destroy(handle)
@@ -1002,6 +1004,9 @@ class NotepadCore:
         return bool(self.lib.np_bin_redo(handle))
 
     def binary_render_rows(self, handle, start_row, row_count, bytes_per_row=16):
+        # Rows at or beyond EOF are omitted; if every requested row is out of
+        # range (or the buffer is empty), returns []. UI callers that want an
+        # empty placeholder row synthesize it themselves.
         if not handle:
             return []
         n = ctypes.c_int(0)
