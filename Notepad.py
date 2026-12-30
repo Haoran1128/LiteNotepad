@@ -4354,8 +4354,10 @@ class LocalHistoryDialog(tk.Toplevel):
         self.result = None
         c = DARK if dark else LIGHT
         self.configure(bg=c["bg"])
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
         body = tk.Frame(self, bg=c["bg"])
-        body.pack(fill="both", expand=True, padx=15, pady=(14, 4))
+        body.grid(row=0, column=0, sticky="nsew", padx=15, pady=(14, 4))
         body.rowconfigure(1, weight=1)
         body.columnconfigure(0, weight=1)
         list_frame = tk.Frame(body, bg=c["bg"])
@@ -4388,9 +4390,9 @@ class LocalHistoryDialog(tk.Toplevel):
         self.preview.configure(yscrollcommand=psb.set)
         self.preview.grid(row=0, column=0, sticky="nsew")
         btns = tk.Frame(self, bg=c["bg"])
-        btns.pack(padx=15, pady=(8, 15), fill="x")
-        btns.grid_columnconfigure(0, weight=1)
-        btns.grid_columnconfigure(1, weight=1)
+        btns.grid(row=1, column=0, sticky="ew", padx=15, pady=(8, 15))
+        btns.grid_columnconfigure(0, weight=1, uniform="dialog_btn")
+        btns.grid_columnconfigure(1, weight=1, uniform="dialog_btn")
         def get_c():
             return DARK if self.dark else LIGHT
         btn_restore, _ = create_flat_button(btns, "Restore", self._restore_selected, get_c)
