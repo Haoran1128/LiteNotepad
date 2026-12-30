@@ -81,8 +81,6 @@ class NotepadCore:
         lib.np_fs_delete_recycle.argtypes = [C]
         lib.np_line_op.restype = P(ctypes.c_char)
         lib.np_line_op.argtypes = [C, I, I, P(I), P(I)]
-        lib.np_export_html_body.restype = P(ctypes.c_char)
-        lib.np_export_html_body.argtypes = [C, C, C, ctypes.POINTER(ctypes.c_char_p), I, P(I)]
         lib.np_count_stats.restype = None
         lib.np_count_stats.argtypes = [C, P(ctypes.c_int64), P(ctypes.c_int64), P(ctypes.c_int64)]
         lib.np_sort_lines.restype = P(ctypes.c_char)
@@ -125,12 +123,6 @@ class NotepadCore:
         lib.np_compute_folds.argtypes = [C, C, P(I), I, P(I), I, I, I, I, I, I, I, I, P(I), P(I)]
         lib.np_free.restype = None
         lib.np_free.argtypes = [ctypes.c_void_p]
-        lib.np_diff_text.restype = P(ctypes.c_char)
-        lib.np_diff_text.argtypes = [C, C, P(I)]
-        lib.np_diff_view.restype = P(ctypes.c_char)
-        lib.np_diff_view.argtypes = [C, C, P(I)]
-        lib.np_markdown_to_html.restype = P(ctypes.c_char)
-        lib.np_markdown_to_html.argtypes = [C, P(I)]
         lib.np_convert_case.restype = P(ctypes.c_char)
         lib.np_convert_case.argtypes = [C, I, P(I)]
         lib.np_add_line_numbers.restype = P(ctypes.c_char)
@@ -139,52 +131,10 @@ class NotepadCore:
         lib.np_remove_line_numbers.argtypes = [C, P(I)]
         lib.np_get_indent.restype = P(C)
         lib.np_get_indent.argtypes = [C, I, P(I)]
+        lib.np_filter_commands.restype = P(I)
+        lib.np_filter_commands.argtypes = [P(C), P(C), P(C), I, C, P(I)]
         lib.np_scan_symbols.restype = P(ctypes.c_char)
         lib.np_scan_symbols.argtypes = [C, C, C, P(I)]
-        I64 = ctypes.c_int64
-        lib.np_bin_create.restype = ctypes.c_void_p
-        lib.np_bin_create.argtypes = []
-        lib.np_bin_destroy.restype = None
-        lib.np_bin_destroy.argtypes = [ctypes.c_void_p]
-        lib.np_bin_load.restype = I
-        lib.np_bin_load.argtypes = [ctypes.c_void_p, C]
-        lib.np_bin_save.restype = I
-        lib.np_bin_save.argtypes = [ctypes.c_void_p, C]
-        lib.np_bin_size.restype = I64
-        lib.np_bin_size.argtypes = [ctypes.c_void_p]
-        lib.np_bin_get_byte.restype = I
-        lib.np_bin_get_byte.argtypes = [ctypes.c_void_p, I64]
-        lib.np_bin_get_data.restype = P(ctypes.c_char)
-        lib.np_bin_get_data.argtypes = [ctypes.c_void_p, P(I)]
-        lib.np_bin_set_byte.restype = I
-        lib.np_bin_set_byte.argtypes = [ctypes.c_void_p, I64, I]
-        lib.np_bin_set_cursor.restype = None
-        lib.np_bin_set_cursor.argtypes = [ctypes.c_void_p, I64, I, I]
-        lib.np_bin_get_state.restype = None
-        lib.np_bin_get_state.argtypes = [
-            ctypes.c_void_p, P(I64), P(I64), P(I), P(I), P(I), P(I), P(I)
-        ]
-        lib.np_bin_input_hex.restype = I
-        lib.np_bin_input_hex.argtypes = [ctypes.c_void_p, I]
-        lib.np_bin_input_ascii.restype = I
-        lib.np_bin_input_ascii.argtypes = [ctypes.c_void_p, I]
-        lib.np_bin_insert_byte.restype = I
-        lib.np_bin_insert_byte.argtypes = [ctypes.c_void_p]
-        lib.np_bin_delete_byte.restype = I
-        lib.np_bin_delete_byte.argtypes = [ctypes.c_void_p]
-        lib.np_bin_undo.restype = I
-        lib.np_bin_undo.argtypes = [ctypes.c_void_p]
-        lib.np_bin_redo.restype = I
-        lib.np_bin_redo.argtypes = [ctypes.c_void_p]
-        lib.np_bin_render_rows.restype = P(ctypes.c_char)
-        lib.np_bin_render_rows.argtypes = [ctypes.c_void_p, I, I, I, P(I)]
-        lib.np_bin_find_all.restype = P(ctypes.c_char)
-        lib.np_bin_find_all.argtypes = [ctypes.c_void_p, C, I, I, I, P(I)]
-        lib.np_bin_replace_all.restype = I
-        lib.np_bin_replace_all.argtypes = [ctypes.c_void_p, C, I, C, I, I, I, P(I)]
-        lib.np_is_binary_file.restype = I
-        lib.np_is_binary_file.argtypes = [C]
-        self.lib = lib
         lib.np_macro_create.restype = ctypes.c_void_p
         lib.np_macro_create.argtypes = []
         lib.np_macro_destroy.restype = None
@@ -221,6 +171,7 @@ class NotepadCore:
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
             ctypes.POINTER(ctypes.c_int)
         ]
+        self.lib = lib
     def read_file(self, path):
         enc_id = ctypes.c_int(0)
         line_ending = ctypes.c_int(0)
@@ -530,25 +481,6 @@ class NotepadCore:
         out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
         self.lib.np_free(ptr)
         return out, nl.value
-    def export_html_body(self, text, filename="", forced_lang="", colors=None):
-        if text is None:
-            return ""
-        if not colors:
-            colors = [None] * 27
-        arr = (ctypes.c_char_p * len(colors))()
-        for i in range(len(colors)):
-            v = colors[i] if i < len(colors) else None
-            arr[i] = v.encode("utf-8") if v else None
-        n = ctypes.c_int(0)
-        ptr = self.lib.np_export_html_body(
-            text.encode("utf-8"), (filename or "").encode("utf-8"), (forced_lang or "").encode("utf-8"),
-            arr, len(colors), ctypes.byref(n)
-        )
-        if not ptr:
-            return ""
-        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
-        self.lib.np_free(ptr)
-        return out
     def count_stats(self, text):
         c = ctypes.c_int64(); l = ctypes.c_int64(); w = ctypes.c_int64()
         self.lib.np_count_stats(text.encode("utf-8"), ctypes.byref(c), ctypes.byref(l), ctypes.byref(w))
@@ -814,32 +746,6 @@ class NotepadCore:
                 folds[arr[i]] = arr[i + 1]
             self.lib.np_free(arr)
         return folds, bool(unres.value)
-    def diff_text(self, text1, text2):
-        if not text1 and not text2: return ""
-        n = ctypes.c_int(0)
-        ptr = self.lib.np_diff_text(text1.encode("utf-8"), text2.encode("utf-8"), ctypes.byref(n))
-        if not ptr: return None
-        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
-        self.lib.np_free(ptr)
-        return out
-    def diff_view(self, text1, text2):
-        n = ctypes.c_int(0)
-        ptr = self.lib.np_diff_view((text1 or "").encode("utf-8"), (text2 or "").encode("utf-8"), ctypes.byref(n))
-        if not ptr:
-            return None
-        raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
-        self.lib.np_free(ptr)
-        return json.loads(raw)
-    def markdown_to_html(self, text):
-        if not text:
-            return ""
-        n = ctypes.c_int(0)
-        ptr = self.lib.np_markdown_to_html(text.encode("utf-8"), ctypes.byref(n))
-        if not ptr:
-            return None
-        out = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
-        self.lib.np_free(ptr)
-        return out
     def convert_case(self, text, mode):
         if not text: return text
         n = ctypes.c_int(0)
@@ -891,182 +797,36 @@ class NotepadCore:
         except Exception:
             return []
 
-    def binary_create(self):
+    def filter_commands(self, items, query=""):
+        items = list(items or [])
+        n = len(items)
+        if n == 0:
+            return []
+        labels_in = []
+        menus_in = []
+        accels_in = []
+        for item in items:
+            label, menu, accel = (item + ("", "", ""))[:3] if len(item) < 3 else item[:3]
+            labels_in.append(str(label or "").encode("utf-8"))
+            menus_in.append(str(menu or "").encode("utf-8"))
+            accels_in.append(str(accel or "").encode("utf-8"))
+        arr_type = ctypes.c_char_p * n
+        labels = arr_type(*labels_in)
+        menus = arr_type(*menus_in)
+        accels = arr_type(*accels_in)
+        cnt = ctypes.c_int(0)
         try:
-            handle = self.lib.np_bin_create()
-            return handle or None
-        except Exception:
-            return None
-
-    def binary_destroy(self, handle):
-        # Handles have a single owner; the native destroy is idempotent, so a
-        # repeated call with the same handle is a safe no-op.
-        if handle:
-            try:
-                self.lib.np_bin_destroy(handle)
-            except Exception:
-                pass
-
-    def binary_load(self, handle, path):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_load(handle, str(path or "").encode("utf-8")))
-
-    def binary_save(self, handle, path):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_save(handle, str(path or "").encode("utf-8")))
-
-    def binary_size(self, handle):
-        if not handle:
-            return 0
-        return int(self.lib.np_bin_size(handle))
-
-    def binary_get_byte(self, handle, offset):
-        if not handle:
-            return -1
-        return int(self.lib.np_bin_get_byte(handle, int(offset)))
-
-    def binary_get_data(self, handle):
-        if not handle:
-            return b""
-        n = ctypes.c_int(0)
-        ptr = self.lib.np_bin_get_data(handle, ctypes.byref(n))
-        if not ptr:
-            return b""
-        try:
-            return ctypes.string_at(ptr, n.value)
-        finally:
-            self.lib.np_free(ptr)
-
-    def binary_set_byte(self, handle, offset, value):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_set_byte(handle, int(offset), int(value)))
-
-    def binary_set_cursor(self, handle, offset, nibble=0, col=0):
-        if not handle:
-            return
-        self.lib.np_bin_set_cursor(handle, int(offset), int(nibble), int(col))
-
-    def binary_get_state(self, handle):
-        sz = ctypes.c_int64(0)
-        off = ctypes.c_int64(0)
-        nib = ctypes.c_int(0)
-        col = ctypes.c_int(0)
-        mod = ctypes.c_int(0)
-        und = ctypes.c_int(0)
-        red = ctypes.c_int(0)
-        if handle:
-            self.lib.np_bin_get_state(
-                handle, ctypes.byref(sz), ctypes.byref(off),
-                ctypes.byref(nib), ctypes.byref(col), ctypes.byref(mod),
-                ctypes.byref(und), ctypes.byref(red)
+            ptr = self.lib.np_filter_commands(
+                labels, menus, accels, n, str(query or "").encode("utf-8"), ctypes.byref(cnt)
             )
-        return {
-            "size": int(sz.value),
-            "offset": int(off.value),
-            "nibble": int(nib.value),
-            "col": "ascii" if col.value else "hex",
-            "modified": bool(mod.value),
-            "undo": int(und.value),
-            "redo": int(red.value),
-        }
-
-    def binary_input_hex(self, handle, digit):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_input_hex(handle, int(digit)))
-
-    def binary_input_ascii(self, handle, ch):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_input_ascii(handle, int(ch)))
-
-    def binary_insert_byte(self, handle):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_insert_byte(handle))
-
-    def binary_delete_byte(self, handle):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_delete_byte(handle))
-
-    def binary_undo(self, handle):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_undo(handle))
-
-    def binary_redo(self, handle):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_redo(handle))
-
-    def binary_render_rows(self, handle, start_row, row_count, bytes_per_row=16):
-        # Rows at or beyond EOF are omitted; if every requested row is out of
-        # range (or the buffer is empty), returns []. UI callers that want an
-        # empty placeholder row synthesize it themselves.
-        if not handle:
-            return []
-        n = ctypes.c_int(0)
-        ptr = self.lib.np_bin_render_rows(
-            handle, int(start_row), int(row_count), int(bytes_per_row), ctypes.byref(n)
-        )
+        except Exception:
+            return list(range(n))
         if not ptr:
             return []
         try:
-            raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
-            data = json.loads(raw)
-        except Exception:
-            return []
+            return [int(ptr[i]) for i in range(cnt.value)]
         finally:
             self.lib.np_free(ptr)
-        if not isinstance(data, list):
-            return []
-        out = []
-        for row in data:
-            if isinstance(row, list) and len(row) >= 3:
-                out.append((int(row[0]), str(row[1]), str(row[2])))
-        return out
-
-    def binary_find_all(self, handle, query, mode=0, match_case=False):
-        if not handle:
-            return {"ok": False, "length": 0, "matches": []}
-        q = query.encode("utf-8") if isinstance(query, str) else bytes(query or b"")
-        n = ctypes.c_int(0)
-        ptr = self.lib.np_bin_find_all(
-            handle, q, len(q), int(mode), 1 if match_case else 0, ctypes.byref(n)
-        )
-        if not ptr:
-            return {"ok": False, "length": 0, "matches": []}
-        try:
-            raw = ctypes.string_at(ptr, n.value).decode("utf-8", errors="replace")
-            data = json.loads(raw)
-        except Exception:
-            data = {"ok": False, "length": 0, "matches": []}
-        finally:
-            self.lib.np_free(ptr)
-        return data if isinstance(data, dict) else {"ok": False, "length": 0, "matches": []}
-
-    def binary_replace_all(self, handle, query, replacement, mode=0, match_case=False):
-        if not handle:
-            return False, -1
-        q = query.encode("utf-8") if isinstance(query, str) else bytes(query or b"")
-        r = replacement.encode("utf-8") if isinstance(replacement, str) else bytes(replacement or b"")
-        cnt = ctypes.c_int(-1)
-        ok = self.lib.np_bin_replace_all(
-            handle, q, len(q), r, len(r), int(mode), 1 if match_case else 0, ctypes.byref(cnt)
-        )
-        return bool(ok), int(cnt.value)
-
-    def is_binary_file(self, path):
-        if not path:
-            return False
-        try:
-            return bool(self.lib.np_is_binary_file(str(path).encode("utf-8")))
-        except Exception:
-            return False
 
     def find_matching_bracket(self, text, cursor_pos):
         if not text:

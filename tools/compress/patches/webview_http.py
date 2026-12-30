@@ -5,11 +5,9 @@ import sys
 from typing import TypeVar, cast
 
 if sys.platform == 'win32' and ('pythonw.exe' in sys.executable or getattr(sys, 'frozen', False)):
-    # bottle.py versions prior to 0.12.23 (the latest on PyPi as of Feb 2023) require stdout and
-    # stderr to exist, which is not the case on Windows with pythonw.exe or PyInstaller >= 5.8.0
-    if sys.stderr is None:  # type: ignore
+    if sys.stderr is None:
         sys.stderr = open(os.devnull, 'w')
-    if sys.stdout is None:  # type: ignore
+    if sys.stdout is None:
         sys.stdout = open(os.devnull, 'w')
 
 
@@ -162,12 +160,12 @@ ServerType = TypeVar('ServerType', bound=BottleServer, covariant=True)
 
 
 class SSLWSGIRefServer(bottle.ServerAdapter):
-    def run(self, handler: WSGIApplication) -> None:  # pragma: no cover
+    def run(self, handler: WSGIApplication) -> None:
         import socket
         from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
         class FixedHandler(WSGIRequestHandler):
-            def address_string(self) -> str:  # Prevent reverse DNS lookups please.
+            def address_string(self) -> str:
                 return self.client_address[0]
 
             def log_request(*args, **kw) -> None:
@@ -177,7 +175,7 @@ class SSLWSGIRefServer(bottle.ServerAdapter):
         handler_cls = cast(WRHT_co, self.options.get('handler_class', FixedHandler))
         server_cls = cast(WST_co, self.options.get('server_class', WSGIServer))
 
-        if ':' in self.host:  # Fix wsgiref for IPv6 addresses.
+        if ':' in self.host:
             if server_cls.address_family == socket.AF_INET:
 
                 class server_cls(server_cls):
@@ -188,14 +186,14 @@ class SSLWSGIRefServer(bottle.ServerAdapter):
         ssl_context.load_cert_chain(self.pywebview_certfile, self.pywebview_keyfile)
         self.srv = make_server(self.host, self.port, handler, server_cls, handler_cls)
         self.srv.socket = ssl_context.wrap_socket(self.srv.socket, server_side=True)
-        self.port = self.srv.server_port  # update port actual port (0 means random)
+        self.port = self.srv.server_port
 
         if os.path.exists(self.pywebview_keyfile):
             os.unlink(self.pywebview_keyfile)
         try:
             self.srv.serve_forever()
         except KeyboardInterrupt:
-            self.srv.server_close()  # Prevent ResourceWarning: unclosed socket
+            self.srv.server_close()
             raise
 
 

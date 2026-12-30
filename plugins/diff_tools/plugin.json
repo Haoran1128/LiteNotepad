@@ -1,0 +1,8 @@
+{
+  "id": "diff_tools",
+  "name": "Diff Tools",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "main.py",
+  "description": "Side-by-side file/text comparison backed by its own diff_core.dll"
+}

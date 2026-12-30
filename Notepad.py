@@ -1,14 +1,13 @@
 import os
 import sys
 import subprocess
+import runpy
 import re
 import json
 import importlib.util
 import traceback
 import webbrowser
 import locale
-import multiprocessing
-import pickle
 import threading
 import queue
 import time
@@ -18,15 +17,16 @@ import codecs
 import shlex
 import hashlib
 import zlib
+import uuid
+import shutil
 import math
+import ctypes
+from ctypes import wintypes
+import winreg
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog
 from tkinter import font as tkfont
-try:
-    import winreg
-except ImportError:
-    winreg = None
 from notepad_core import get_core, TAG_BY_ID, NpLexerState
 APP_NAME = "Notepad"
 
@@ -163,13 +163,6 @@ def _shortcut_seq(shortcut):
     return seqs[-1]
 
 
-def _enabled_ok(fn):
-    try:
-        return bool(fn())
-    except Exception:
-        return False
-
-
 def _module_name(pid):
     return "litenotepad_plugin_" + re.sub(r"[^A-Za-z0-9_]", "_", pid)
 
@@ -264,19 +257,90 @@ class PluginAPI:
     def show_info(self, title, text):
         ModernMessageBox(
             self.app.root, str(title), str(text), buttons=("OK",),
-            dark=bool(getattr(self.app, "dark_on", False)),
+            dark=bool(self.app.dark_on),
         )
 
     def show_error(self, title, text):
         ModernMessageBox(
             self.app.root, str(title), str(text), buttons=("OK",),
-            dark=bool(getattr(self.app, "dark_on", False)),
+            dark=bool(self.app.dark_on),
         )
+
+    def show_message(self, title, text, buttons=("OK",), parent=None, dark=None):
+        dlg = ModernMessageBox(
+            parent or self.app.root, str(title), str(text), buttons=tuple(buttons),
+            dark=bool(self.app.dark_on) if dark is None else bool(dark),
+        )
+        return dlg.result
+
+    def get_theme_colors(self, dark=None):
+        if dark is None:
+            dark = bool(self.app.dark_on)
+        return dict(DARK if dark else LIGHT)
+
+    def set_window_title_theme(self, window, dark=None):
+        if dark is None:
+            dark = bool(self.app.dark_on)
+        set_win_title_theme(window, bool(dark))
+
+    def add_recent_file(self, path):
+        try:
+            self.app._add_recent_file(str(path))
+            return True
+        except Exception:
+            return False
+
+    def register_file_opener(self, callback):
+        self._manager.register_file_opener(self.plugin_id, callback)
+
+    def register_theme_listener(self, callback):
+        self._manager.register_theme_listener(self.plugin_id, callback)
+
+    def register_close_handler(self, callback):
+        self._manager.register_close_handler(self.plugin_id, callback)
+
+    def current_text_widget(self):
+        return self._text_widget()
+
+    def read_file_text(self, path):
+        content = self.app.core.read_file(str(path))[0]
+        if content is None:
+            raise OSError(f"Failed to read file: {path}")
+        return content
+
+    def get_open_filetypes(self):
+        return list(FILE_TYPES)
+
+    def get_font_size(self):
+        return getattr(self.app, "font_size", DEFAULT_FONT_SIZE)
+
+    def get_forced_language(self):
+        return getattr(self.app, "_forced_lexer_name", None) or ""
+
+    def syntax_highlight(self, text, filename="", forced_lang=""):
+        return self.app.core.syntax_highlight(text, filename, forced_lang)
+
+    def get_syntax_colors(self, dark=None):
+        if dark is None:
+            dark = bool(self.app.dark_on)
+        c = DARK if dark else LIGHT
+        return [c.get(TAG_BY_ID.get(tid)) for tid in range(27)]
+
+    def spawn_script(self, script_path, args=()):
+        args = [str(a) for a in args]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--plugin-worker", str(script_path)] + args
+        else:
+            cmd = [sys.executable, str(script_path)] + args
+        kwargs = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        return subprocess.Popen(cmd, **kwargs)
 
     def ask_string(self, title, prompt, initial=""):
         dlg = ModernInputDialog(
             self.app.root, str(title), str(prompt), initial=str(initial),
-            dark=bool(getattr(self.app, "dark_on", False)),
+            dark=bool(self.app.dark_on),
         )
         return dlg.result
 
@@ -322,13 +386,13 @@ class PluginManager:
         self._plugin_order = {}
         self._command_pos = {}
         self._enabled_error_keys = {}
-        raw = app.cfg.get("plugins", {})
+        self._file_openers = {}
+        self._theme_listeners = {}
+        self._close_handlers = {}
+        raw = app.cfg.get("plugins")
         if not isinstance(raw, dict):
             raw = {}
-            try:
-                app.cfg["plugins"] = raw
-            except Exception:
-                pass
+            app.cfg["plugins"] = raw
         self._state = raw
 
     def _plugin_state(self, pid):
@@ -512,13 +576,6 @@ class PluginManager:
             self._failures.pop(pid, None)
         return True
 
-    def toggle_plugin(self, pid):
-        if pid not in self.available:
-            return None
-        new_value = not self.is_plugin_enabled(pid)
-        self.set_plugin_enabled(pid, new_value)
-        return new_value
-
     def show_plugin_manager(self):
         dlg = self._manager_dialog
         if dlg is not None:
@@ -540,6 +597,49 @@ class PluginManager:
                 if self._shortcut_map.get(seq) == cid:
                     self._shortcut_map.pop(seq, None)
         self.remove_external_tools(owner)
+        self._file_openers.pop(owner, None)
+        self._theme_listeners.pop(owner, None)
+        self._close_handlers.pop(owner, None)
+
+    def register_file_opener(self, owner, callback):
+        if callable(callback):
+            self._file_openers.setdefault(owner, []).append(callback)
+
+    def register_theme_listener(self, owner, callback):
+        if callable(callback):
+            self._theme_listeners.setdefault(owner, []).append(callback)
+
+    def register_close_handler(self, owner, callback):
+        if callable(callback):
+            self._close_handlers.setdefault(owner, []).append(callback)
+
+    def try_open_file(self, path):
+        for owner, callbacks in list(self._file_openers.items()):
+            for callback in list(callbacks):
+                try:
+                    if callback(path):
+                        return True
+                except Exception as exc:
+                    self._log_error("open file " + owner, exc)
+        return False
+
+    def notify_theme_change(self, dark):
+        for owner, callbacks in list(self._theme_listeners.items()):
+            for callback in list(callbacks):
+                try:
+                    callback(bool(dark))
+                except Exception as exc:
+                    self._log_error("theme " + owner, exc)
+
+    def run_close_handlers(self):
+        for owner, callbacks in list(self._close_handlers.items()):
+            for callback in list(callbacks):
+                try:
+                    if callback() is False:
+                        return False
+                except Exception as exc:
+                    self._log_error("close " + owner, exc)
+        return True
 
     def _drop_plugin_modules(self, pid):
         modname = _module_name(pid)
@@ -590,12 +690,8 @@ class PluginManager:
         target = self.plugin_dirs[0]
         try:
             os.makedirs(target, exist_ok=True)
-            if hasattr(os, "startfile"):
-                os.startfile(target)
-            else:
-                import subprocess
-                subprocess.Popen(["xdg-open", target])
-        except Exception as exc:
+            os.startfile(target)
+        except OSError as exc:
             self._log_error("open plugins folder", exc)
 
     def register_command(self, owner, command_id, title, callback, shortcut=None,
@@ -645,25 +741,10 @@ class PluginManager:
         return cid
 
     def _editor_text_widgets(self):
-        try:
-            tabs = self.app._all_tabs()
-        except Exception:
-            tabs = []
-        out = []
-        for tab in tabs:
-            try:
-                widget = tab.get("text")
-            except Exception:
-                widget = None
-            if widget is not None:
-                out.append(widget)
-        return out
+        return [tab.get("text") for tab in self.app._all_tabs() if tab.get("text") is not None]
 
     def _bind_seq_to_widget(self, seq, widget):
-        try:
-            widget.bind(seq, lambda e, s=seq: self._on_shortcut(s), add="+")
-        except Exception:
-            pass
+        widget.bind(seq, lambda e, s=seq: self._on_shortcut(s), add="+")
 
     def _bind_seq_on_editors(self, seq):
         for widget in self._editor_text_widgets():
@@ -706,7 +787,7 @@ class PluginManager:
             try:
                 ModernMessageBox(
                     self.app.root, "Plugin Error", "%s\n\n%s" % (cid, exc),
-                    buttons=("OK",), dark=bool(getattr(self.app, "dark_on", False)),
+                    buttons=("OK",), dark=bool(self.app.dark_on),
                 )
             except Exception:
                 pass
@@ -750,9 +831,7 @@ class PluginManager:
 
     def register_external_tool(self, owner, name, command, cwd="", save_before_run=True,
                                parse_diagnostics=True):
-        tools = getattr(self.app, "external_tools", None)
-        if not isinstance(tools, list):
-            return False
+        tools = self.app.external_tools
         self.remove_external_tools(owner)
         tool = {
             "name": str(name),
@@ -769,9 +848,7 @@ class PluginManager:
         owned = self._plugin_tools.pop(owner, None)
         if not owned:
             return
-        tools = getattr(self.app, "external_tools", None)
-        if not isinstance(tools, list):
-            return
+        tools = self.app.external_tools
         drop_ids = {id(t) for t in owned}
         tools[:] = [t for t in tools if id(t) not in drop_ids]
 
@@ -800,16 +877,13 @@ class _PluginManagerDialog(tk.Toplevel):
     def __init__(self, manager):
         super().__init__(manager.app.root)
         self.manager = manager
-        self.dark = bool(getattr(manager.app, "dark_on", False))
+        self.dark = bool(manager.app.dark_on)
         self.c = _UI_DARK if self.dark else _UI_LIGHT
         self.vars = {}
         self.status_labels = {}
         self.check_boxes = {}
         self.row_frames = {}
-        try:
-            scale = float(manager.app.root.winfo_fpixels("1i")) / 96.0
-        except Exception:
-            scale = 1.0
+        scale = float(manager.app.root.winfo_fpixels("1i")) / 96.0
         self._scale = max(1.0, min(3.0, scale))
         self._box_size = max(14, round(14 * self._scale))
         self._canvas = None
@@ -841,15 +915,7 @@ class _PluginManagerDialog(tk.Toplevel):
         self.focus_set()
 
     def _apply_title_theme(self):
-        for modname in ("Notepad", "__main__"):
-            mod = sys.modules.get(modname)
-            fn = getattr(mod, "set_win_title_theme", None)
-            if callable(fn):
-                try:
-                    fn(self, self.dark)
-                    return
-                except Exception:
-                    pass
+        set_win_title_theme(self, self.dark)
 
     def _draw_check(self, canvas, checked):
         draw_modern_checkbox(canvas, checked, DARK if self.dark else LIGHT,
@@ -1094,42 +1160,6 @@ FILE_TYPES = [
     ("Terraform Files (*.tf;*.tfvars;*.hcl)", "*.tf;*.tfvars;*.hcl"),
     ("All Files (*.*)", "*.*"),
 ]
-BINARY_EXTS = {
-    ".bin", ".dat", ".exe", ".dll", ".sys", ".obj", ".o", ".lib", ".a", ".so", ".dylib",
-    ".class", ".pyc", ".pyo", ".wasm", ".zip", ".7z", ".rar", ".gz", ".tar", ".bz2", ".xz",
-    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".tif", ".tiff",
-    ".pdf", ".docx", ".xlsx", ".pptx", ".mp3", ".wav", ".flac", ".ogg",
-    ".mp4", ".mkv", ".avi", ".mov", ".ttf", ".otf", ".woff", ".woff2",
-    ".db", ".sqlite", ".sqlite3", ".lnk", ".res", ".pdb",
-}
-BINARY_FILE_TYPES = [
-    ("Binary Files", "*.bin;*.dat;*.exe;*.dll;*.sys;*.obj;*.lib;*.zip;*.7z;*.rar;*.png;*.jpg;*.jpeg;*.gif;*.ico;*.pdf"),
-    ("All Files (*.*)", "*.*"),
-]
-def is_binary_file(path):
-    try:
-        core = get_core()
-        return bool(core.is_binary_file(path))
-    except Exception:
-        pass
-    try:
-        with open(path, "rb") as f:
-            sample = f.read(8192)
-    except OSError:
-        return False
-    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return False
-    try:
-        if os.path.splitext(path)[1].lower() in BINARY_EXTS:
-            return True
-    except Exception:
-        pass
-    if not sample:
-        return False
-    if b"\x00" in sample:
-        return True
-    controls = sum(1 for b in sample if b < 32 and b not in (9, 10, 12, 13))
-    return (controls / len(sample)) > 0.10
 DEFAULT_FONT_SIZE = 12
 AUTOCOMPLETE_FONT_SIZE = 12
 MIN_ZOOM_PERCENT = 10
@@ -1157,11 +1187,6 @@ TOOL_PLACEHOLDER_RE = re.compile(
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 DEFAULT_COMPILE_ARGS = "-std=c++17 -O2 -Wall"
 DEFAULT_RUN_TIMEOUT = 5.0
-TOOL_PLACEHOLDER_HINT = (
-    "Placeholders: {file}  {file_dir}  {dir}  {file_name}  {name}  {file_stem}  {stem}  {file_ext}  {workspace}  {line}  {col}\n"
-    "Examples: clang++ \"{file}\" -o \"{file_stem}.exe\" -fdiagnostics-color=never    build.bat \"{file}\"\n"
-    "Working directory blank = current file folder"
-)
 LIGHT = {
     "bg":"#ffffff","fg":"#1f2328","insert":"#000000","select_bg":"#cce8ff","select_fg":"#000000","status_bg":"#f3f3f3","status_fg":"#333333","menu_bg":"#f5f5f5","menu_fg":"#111111","active_bg":"#e5f3ff","active_fg":"#000000","btn_bg":"#f0f0f0","btn_fg":"#000000","btn_active":"#e0e0e0","entry_bg":"#f7f7f7","entry_border":"#cccccc","border":"#e0e0e0","line_num_bg":"#f8f8f8","line_num_fg":"#999999","caret_line":"#ededed","modified_bar":"#4285d4","bracket_match_bg":"#b4d8ff","bookmark_bg":"#fff3c4","bookmark_bar":"#c98a00",
     "search_hit_bg":"#fff280","search_hit_dark_bg":"#605000",
@@ -2697,227 +2722,90 @@ class MacroRecorder:
             self.core.macro_destroy(self._handle)
             self._handle = None
 def _refresh_hwnd_titlebar(hwnd):
-    if sys.platform != "win32" or not hwnd:
+    if not hwnd:
         return
-    try:
-        import ctypes
-        from ctypes import wintypes
-        user32 = ctypes.windll.user32
-        user32.SendMessageW.argtypes = [
-            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
-        ]
-        user32.SendMessageW.restype = wintypes.LPARAM
-        user32.GetForegroundWindow.restype = wintypes.HWND
-        h = wintypes.HWND(int(hwnd))
-        try:
-            active = int(user32.GetForegroundWindow() or 0) == int(hwnd)
-        except Exception:
-            active = True
+    user32 = ctypes.windll.user32
+    user32.SendMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    ]
+    user32.SendMessageW.restype = wintypes.LPARAM
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    h = wintypes.HWND(int(hwnd))
+    active = int(user32.GetForegroundWindow() or 0) == int(hwnd)
+    user32.SendMessageW(h, 0x0086, 0, 0)
+    user32.SendMessageW(h, 0x0086, 1, 0)
+    if not active:
         user32.SendMessageW(h, 0x0086, 0, 0)
-        user32.SendMessageW(h, 0x0086, 1, 0)
-        if not active:
-            user32.SendMessageW(h, 0x0086, 0, 0)
-    except Exception:
-        pass
 
 def _apply_titlebar_theme(tk_win, is_dark: bool):
-    if sys.platform != "win32":
-        return
     try:
         if not tk_win.winfo_exists():
             return
-    except Exception:
+    except tk.TclError:
         return
-    try:
-        import ctypes
-        from ctypes import wintypes
-        dwmapi = ctypes.windll.dwmapi
-        user32 = ctypes.windll.user32
-        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-        user32.GetAncestor.restype = wintypes.HWND
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        dwmapi.DwmSetWindowAttribute.argtypes = [
-            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
-        ]
-        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
-        child_hwnd = tk_win.winfo_id()
-        hwnd = int(user32.GetAncestor(child_hwnd, 2) or child_hwnd)
-        if not hwnd:
-            return
-        try:
-            build = sys.getwindowsversion().build
-        except Exception:
-            build = 0
-        theme = DARK if is_dark else LIGHT
-        if build >= 22000:
-            cap_color = theme.get("titlebar_bg") or theme.get("bg") or ("#1e1e1e" if is_dark else "#ffffff")
-            txt_color = theme.get("titlebar_fg") or theme.get("fg") or ("#d4d4d4" if is_dark else "#1f2328")
-            state = (bool(is_dark), str(cap_color), str(txt_color), build)
-        else:
-            cap_color = txt_color = None
-            state = (bool(is_dark), build)
-        if getattr(tk_win, "_titlebar_theme_state", None) == state:
-            return
-        dark_val = wintypes.DWORD(1 if is_dark else 0)
+    dwmapi = ctypes.windll.dwmapi
+    user32 = ctypes.windll.user32
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    dwmapi.DwmSetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+    ]
+    dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+    child_hwnd = tk_win.winfo_id()
+    hwnd = int(user32.GetAncestor(child_hwnd, 2) or child_hwnd)
+    if not hwnd:
+        return
+    build = sys.getwindowsversion().build
+    theme = DARK if is_dark else LIGHT
+    if build >= 22000:
+        cap_color = theme.get("titlebar_bg") or theme.get("bg") or ("#1e1e1e" if is_dark else "#ffffff")
+        txt_color = theme.get("titlebar_fg") or theme.get("fg") or ("#d4d4d4" if is_dark else "#1f2328")
+        state = (bool(is_dark), str(cap_color), str(txt_color), build)
+    else:
+        cap_color = txt_color = None
+        state = (bool(is_dark), build)
+    if getattr(tk_win, "_titlebar_theme_state", None) == state:
+        return
+    dark_val = wintypes.DWORD(1 if is_dark else 0)
+    for attr in (20, 19):
         dwmapi.DwmSetWindowAttribute(
-            wintypes.HWND(hwnd), wintypes.DWORD(20),
+            wintypes.HWND(hwnd), wintypes.DWORD(attr),
             ctypes.byref(dark_val), ctypes.sizeof(dark_val)
         )
-        dwmapi.DwmSetWindowAttribute(
-            wintypes.HWND(hwnd), wintypes.DWORD(19),
-            ctypes.byref(dark_val), ctypes.sizeof(dark_val)
-        )
-        if build >= 22000:
-            cap_val = wintypes.DWORD(_hex_to_colorref(cap_color, tk_win))
-            txt_val = wintypes.DWORD(_hex_to_colorref(txt_color, tk_win))
+    if build >= 22000:
+        cap_val = wintypes.DWORD(_hex_to_colorref(cap_color, tk_win))
+        txt_val = wintypes.DWORD(_hex_to_colorref(txt_color, tk_win))
+        for attr, val in ((35, cap_val), (36, txt_val)):
             dwmapi.DwmSetWindowAttribute(
-                wintypes.HWND(hwnd), wintypes.DWORD(35),
-                ctypes.byref(cap_val), ctypes.sizeof(cap_val)
+                wintypes.HWND(hwnd), wintypes.DWORD(attr),
+                ctypes.byref(val), ctypes.sizeof(val)
             )
-            dwmapi.DwmSetWindowAttribute(
-                wintypes.HWND(hwnd), wintypes.DWORD(36),
-                ctypes.byref(txt_val), ctypes.sizeof(txt_val)
-            )
-        visible = bool(user32.IsWindowVisible(wintypes.HWND(hwnd)))
-        if visible and build < 22000:
-            _refresh_hwnd_titlebar(hwnd)
-        tk_win._titlebar_theme_state = state
-        tk_win._titlebar_theme_applied_visible = visible
-    except Exception:
-        pass
+    visible = bool(user32.IsWindowVisible(wintypes.HWND(hwnd)))
+    if visible and build < 22000:
+        _refresh_hwnd_titlebar(hwnd)
+    tk_win._titlebar_theme_state = state
+    tk_win._titlebar_theme_applied_visible = visible
+
 def set_win_title_theme(tk_win, is_dark: bool):
-    if sys.platform != "win32":
-        return
     try:
         if not tk_win.winfo_exists():
             return
-    except Exception:
+    except tk.TclError:
         return
     tk_win._titlebar_theme_dark = bool(is_dark)
     _apply_titlebar_theme(tk_win, is_dark)
-    if not getattr(tk_win, "_titlebar_theme_map_bound", False):
-        try:
-            tk_win._titlebar_theme_map_bound = True
-            def _on_titlebar_map(e, w=tk_win):
-                if e.widget is not w:
-                    return
-                if not getattr(w, "_titlebar_theme_applied_visible", False):
-                    w._titlebar_theme_state = None
-                _apply_titlebar_theme(w, bool(getattr(w, "_titlebar_theme_dark", False)))
-            tk_win.bind("<Map>", _on_titlebar_map, add="+")
-        except Exception:
-            pass
-
-_TITLEBAR_HWND_STATES = {}
-def apply_hwnd_titlebar_theme(hwnd, is_dark: bool, cap_color=None, txt_color=None):
-    if sys.platform != "win32" or not hwnd:
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-        dwmapi = ctypes.windll.dwmapi
-        user32 = ctypes.windll.user32
-        dwmapi.DwmSetWindowAttribute.argtypes = [
-            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
-        ]
-        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        h = wintypes.HWND(int(hwnd))
-        cap = cap_color or ("#1e1e1e" if is_dark else "#ffffff")
-        txt = txt_color or ("#d4d4d4" if is_dark else "#1f2328")
-        try:
-            build = sys.getwindowsversion().build
-        except Exception:
-            build = 0
-        state = (bool(is_dark), str(cap), str(txt), build)
-        try:
-            visible = bool(user32.IsWindowVisible(h))
-        except Exception:
-            visible = True
-        if visible and _TITLEBAR_HWND_STATES.get(int(hwnd)) == state:
-            return True
-        dark_val = wintypes.DWORD(1 if is_dark else 0)
-        for attr in (20, 19):
-            try:
-                dwmapi.DwmSetWindowAttribute(h, wintypes.DWORD(attr),
-                                             ctypes.byref(dark_val),
-                                             ctypes.sizeof(dark_val))
-            except Exception:
-                pass
-        if build >= 22000:
-            try:
-                backdrop = wintypes.DWORD(1)
-                dwmapi.DwmSetWindowAttribute(h, wintypes.DWORD(38),
-                                             ctypes.byref(backdrop),
-                                             ctypes.sizeof(backdrop))
-            except Exception:
-                pass
-            cap_val = wintypes.DWORD(_hex_to_colorref(cap))
-            txt_val = wintypes.DWORD(_hex_to_colorref(txt))
-            for attr, val in ((35, cap_val), (36, txt_val)):
-                try:
-                    dwmapi.DwmSetWindowAttribute(h, wintypes.DWORD(attr),
-                                                 ctypes.byref(val),
-                                                 ctypes.sizeof(val))
-                except Exception:
-                    pass
-        try:
-            user32.SetWindowPos.argtypes = [
-                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                ctypes.c_int, ctypes.c_int, wintypes.UINT
-            ]
-            user32.SetWindowPos(h, wintypes.HWND(0), 0, 0, 0, 0,
-                                0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
-        except Exception:
-            pass
-        _refresh_hwnd_titlebar(hwnd)
-        if visible:
-            _TITLEBAR_HWND_STATES[int(hwnd)] = state
-        return True
-    except Exception:
-        return False
-
-def _find_window_by_pid_title(pid, title):
-    if sys.platform != "win32":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-        user32 = ctypes.windll.user32
-        found = []
-        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        user32.GetWindowThreadProcessId.argtypes = [
-            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
-        ]
-        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        def _cb(hwnd, lparam):
-            try:
-                proc_id = wintypes.DWORD(0)
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
-                if proc_id.value != int(pid):
-                    return True
-                if not user32.IsWindowVisible(hwnd):
-                    return True
-                n = user32.GetWindowTextLengthW(hwnd)
-                if n <= 0:
-                    return True
-                buf = ctypes.create_unicode_buffer(n + 1)
-                user32.GetWindowTextW(hwnd, buf, n + 1)
-                if buf.value == title:
-                    found.append(int(hwnd))
-                    return False
-            except Exception:
-                pass
-            return True
-        cb_ref = EnumProc(_cb)
-        user32.EnumWindows(cb_ref, 0)
-        return found[0] if found else None
-    except Exception:
-        return None
+    if getattr(tk_win, "_titlebar_theme_map_bound", False):
+        return
+    tk_win._titlebar_theme_map_bound = True
+    def _on_titlebar_map(e, w=tk_win):
+        if e.widget is not w:
+            return
+        if not getattr(w, "_titlebar_theme_applied_visible", False):
+            w._titlebar_theme_state = None
+        _apply_titlebar_theme(w, bool(getattr(w, "_titlebar_theme_dark", False)))
+    tk_win.bind("<Map>", _on_titlebar_map, add="+")
 
 _TK_NAMED_COLORS = frozenset("""
 aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond
@@ -3238,9 +3126,34 @@ def save_config(cfg_data):
             json.dump(cfg_data, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+AUTOSAVE_INTERVAL_MS = 30000
+HISTORY_LIMIT = 50
+def _data_dir():
+    return os.path.dirname(get_config_path())
+def _autosave_dir():
+    return os.path.join(_data_dir(), "autosave")
+def _history_root():
+    return os.path.join(_data_dir(), "history")
+def _doc_key_for_path(path):
+    norm = os.path.normcase(os.path.abspath(path))
+    return "file_" + hashlib.sha1(norm.encode("utf-8", "surrogatepass")).hexdigest()
+def _atomic_write_text(path, content):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, f".{os.path.basename(path)}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+def _atomic_write_json(path, data):
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 def get_system_dark_mode():
-    if not winreg:
-        return False
     try:
         key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                              r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
@@ -3252,8 +3165,7 @@ def get_system_dark_mode():
 def get_dpi_scale(master):
     try:
         hwnd = master.winfo_id()
-        from ctypes import windll
-        dpi = windll.user32.GetDpiForWindow(hwnd)
+        dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
         return max(1.0, dpi / 96.0)
     except Exception:
         return 1.0
@@ -3439,57 +3351,68 @@ class ModernCheckbox(tk.Frame):
         self.var.set(not self.var.get())
     def _draw(self, *args):
         draw_modern_checkbox(self.box, self.var.get(), self.c, self.c["bg"])
-class ModernMessageBox(tk.Toplevel):
-    def __init__(self, parent, title, message, buttons=("OK",), dark=False):
+class BaseDialog(tk.Toplevel):
+    def __init__(self, parent, title, dark=False, modal=True, resizable=False):
         super().__init__(parent)
-        self.title(title)
-        self.transient(parent)
-        self.resizable(False, False)
+        self._parent = parent
         self.result = None
         self.dark = dark
-        self.configure(bg=DARK["bg"] if dark else LIGHT["bg"])
-        self._build_ui(message, buttons)
+        self._modal = modal
+        self.title(title)
+        self.transient(parent)
+        self.resizable(resizable, resizable)
+        self.configure(bg=self._get_cur_color()["bg"])
+    def _get_cur_color(self):
+        return DARK if self.dark else LIGHT
+    def _build_button_bar(self, buttons, pady=(0, 15), padx=15):
+        c = self._get_cur_color()
+        bar = tk.Frame(self, bg=c["bg"])
+        bar.pack(pady=pady, padx=padx, fill="x")
+        for index, (text, command) in enumerate(buttons):
+            bar.grid_columnconfigure(index, weight=1, uniform="dialog_btn")
+            btn, _ = create_flat_button(bar, text, command, self._get_cur_color)
+            btn.grid(row=0, column=index, sticky="ew", padx=3)
+        return bar
+    def _show(self, min_width=0, focus_widget=None, select_all=False):
         self.update_idletasks()
-        w = max(300, self.winfo_reqwidth())
+        w = self.winfo_reqwidth()
+        if min_width:
+            w = max(min_width, w)
         h = max(1, self.winfo_reqheight())
+        parent = self._parent
         x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
         y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
         self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
-        set_win_title_theme(self, dark)
+        set_win_title_theme(self, self.dark)
         try:
             self.deiconify()
             self.lift()
         except tk.TclError:
             pass
-        self.grab_set()
-        self.wait_window()
-    def _get_cur_color(self):
-        return DARK if self.dark else LIGHT
-    def _build_ui(self, message, buttons):
+        if self._modal:
+            self.grab_set()
+        if focus_widget is not None:
+            focus_widget.focus_set()
+            if select_all:
+                focus_widget.selection_range(0, tk.END)
+        if self._modal:
+            self.wait_window()
+class ModernMessageBox(BaseDialog):
+    def __init__(self, parent, title, message, buttons=("OK",), dark=False):
+        super().__init__(parent, title, dark)
         c = self._get_cur_color()
         lbl = tk.Label(self, text=message, bg=c["bg"], fg=c["fg"],
                        font=("Segoe UI", 10), wraplength=260, justify="center")
         lbl.pack(padx=20, pady=(20, 15), fill="x")
-        btns = tk.Frame(self, bg=c["bg"])
-        btns.pack(pady=(0, 15), padx=15, fill="x")
-        def get_c():
-            return self._get_cur_color()
-        for text in buttons:
-            def callback(t=text):
-                self.result = t
-                self.destroy()
-            btn_widget, _ = create_flat_button(btns, text, callback, get_c)
-            btn_widget.pack(side="left", fill="x", expand=True, padx=3)
-class ModernInputDialog(tk.Toplevel):
+        def choose(t):
+            self.result = t
+            self.destroy()
+        self._build_button_bar([(text, lambda t=text: choose(t)) for text in buttons])
+        self._show(min_width=300)
+class ModernInputDialog(BaseDialog):
     def __init__(self, parent, title, prompt, initial="", dark=False, ok_text="OK"):
-        super().__init__(parent)
-        self.title(title)
-        self.transient(parent)
-        self.resizable(False, False)
-        self.result = None
-        self.dark = dark
-        c = DARK if dark else LIGHT
-        self.configure(bg=c["bg"])
+        super().__init__(parent, title, dark)
+        c = self._get_cur_color()
         tk.Label(
             self, text=prompt, bg=c["bg"], fg=c["fg"],
             font=("Segoe UI", 10), anchor="w"
@@ -3502,47 +3425,22 @@ class ModernInputDialog(tk.Toplevel):
             font=("Segoe UI", 10)
         )
         self.entry.pack(fill="x", padx=20, ipady=5, pady=(0, 14))
-        btns = tk.Frame(self, bg=c["bg"])
-        btns.pack(pady=(0, 15), padx=15, fill="x")
-        def get_c():
-            return DARK if self.dark else LIGHT
         def confirm():
             self.result = self.var.get()
             self.destroy()
         def cancel():
             self.result = None
             self.destroy()
-        btn_ok, _ = create_flat_button(btns, ok_text, confirm, get_c)
-        btn_ok.pack(side="left", fill="x", expand=True, padx=3)
-        btn_cancel, _ = create_flat_button(btns, "Cancel", cancel, get_c)
-        btn_cancel.pack(side="left", fill="x", expand=True, padx=3)
+        self._build_button_bar([(ok_text, confirm), ("Cancel", cancel)])
         self.bind("<Return>", lambda e: confirm())
         self.bind("<Escape>", lambda e: cancel())
-        self.update_idletasks()
-        w = max(340, self.winfo_reqwidth())
-        h = max(1, self.winfo_reqheight())
-        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
-        self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
-        set_win_title_theme(self, dark)
-        try:
-            self.deiconify()
-            self.lift()
-        except tk.TclError:
-            pass
-        self.grab_set()
-        self.entry.focus_set()
-        self.entry.selection_range(0, tk.END)
-        self.wait_window()
+        self._show(min_width=340, focus_widget=self.entry, select_all=True)
 class ThemeSelectorDialog(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app.root)
         self.app = app
         self._canvas = None
-        try:
-            scale = float(app.root.winfo_fpixels("1i")) / 96.0
-        except Exception:
-            scale = 1.0
+        scale = float(app.root.winfo_fpixels("1i")) / 96.0
         self._scale = max(1.0, min(3.0, scale))
         self._row_h = max(1, round(39 * self._scale))
         self._sw_size = max(8, round(13 * self._scale))
@@ -3578,15 +3476,7 @@ class ThemeSelectorDialog(tk.Toplevel):
     def _sub_color(self, c):
         return c.get("line_num_fg") or c.get("status_fg") or c["fg"]
     def _apply_title_theme(self):
-        for modname in ("Notepad", "__main__"):
-            mod = sys.modules.get(modname)
-            fn = getattr(mod, "set_win_title_theme", None)
-            if callable(fn):
-                try:
-                    fn(self, bool(self.app.dark_on))
-                    return
-                except Exception:
-                    pass
+        set_win_title_theme(self, bool(self.app.dark_on))
     def _on_mousewheel(self, event):
         canvas = self._canvas
         if canvas is None:
@@ -3642,7 +3532,6 @@ class ThemeSelectorDialog(tk.Toplevel):
     def _draw_swatches(self, canvas, colors, bg, border):
         s = self._sw_size
         gap = self._sw_gap
-        count = max(1, len(colors))
         canvas.configure(bg=bg)
         canvas.delete("all")
         for i, col in enumerate(colors):
@@ -3674,17 +3563,7 @@ class ThemeSelectorDialog(tk.Toplevel):
         )
         scroll = ModernScrollbar(body, orient=tk.VERTICAL, command=canvas.yview)
         scroll.configure(width=ModernScrollbar.THICKNESS)
-        try:
-            scroll.update_theme(c["bg"], c["border"], self._accent(c))
-        except Exception:
-            try:
-                scroll.bg_color = c["bg"]
-                scroll.thumb_color = c["border"]
-                scroll.thumb_hover_color = self._accent(c)
-                scroll.configure(bg=c["bg"])
-                scroll._draw()
-            except Exception:
-                pass
+        scroll.update_theme(c["bg"], c["border"], self._accent(c))
         scroll.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
         canvas.configure(yscrollcommand=scroll.set)
@@ -4072,12 +3951,10 @@ class ToolEditDialog(tk.Toplevel):
                              relief="flat", highlightthickness=1, highlightbackground=c["entry_border"],
                              highlightcolor=c["active_bg"], font=("Consolas", 9), width=54)
         cwd_entry.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=(0, 8))
-        hint = tk.Label(body, text=TOOL_PLACEHOLDER_HINT, bg=c["bg"], fg=c["line_num_fg"], font=("Segoe UI", 8), anchor="w", justify="left")
-        hint.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 10))
         self.save_var = tk.BooleanVar(value=bool((tool or {}).get("save_before_run", True)))
         self.parse_var = tk.BooleanVar(value=bool((tool or {}).get("parse_diagnostics", True)))
-        ModernCheckbox(body, "Save current file before running", self.save_var, dark=dark).grid(row=4, column=0, columnspan=2, sticky="w", pady=3)
-        ModernCheckbox(body, "Parse file:line:col diagnostics from output", self.parse_var, dark=dark).grid(row=5, column=0, columnspan=2, sticky="w", pady=3)
+        ModernCheckbox(body, "Save current file before running", self.save_var, dark=dark).grid(row=3, column=0, columnspan=2, sticky="w", pady=3)
+        ModernCheckbox(body, "Parse file:line:col diagnostics from output", self.parse_var, dark=dark).grid(row=4, column=0, columnspan=2, sticky="w", pady=3)
         btns = tk.Frame(self, bg=c["bg"])
         btns.pack(padx=20, pady=(10, 16), fill="x")
         btns.grid_columnconfigure(0, weight=1)
@@ -4385,21 +4262,21 @@ class RecentFilesDialog(tk.Toplevel):
         self.configure(bg=c["bg"])
         list_frame = tk.Frame(self, bg=c["bg"])
         list_frame.pack(padx=15, pady=(12, 4), fill="both", expand=True)
-        
+
         self.lb = tk.Listbox(
             list_frame, bg=c["entry_bg"], fg=c["fg"],
             selectbackground=c["active_bg"], selectforeground=c["active_fg"],
             font=("Segoe UI", 9), activestyle="none", height=15,
             relief="flat", highlightthickness=1, highlightbackground=c["entry_border"],
         )
-        
+
         sb = ModernScrollbar(list_frame, orient=tk.VERTICAL, command=self.lb.yview)
         sb.update_theme(c["entry_bg"], c["border"], c["active_bg"])
         sb.pack(side="right", fill="y")
-        
+
         self.lb.configure(yscrollcommand=sb.set)
         self.lb.pack(side="left", fill="both", expand=True)
-        
+
         self._populate()
         self.lb.bind("<Double-Button-1>", lambda e: self._open_selected())
         self.lb.bind("<Return>", lambda e: self._open_selected())
@@ -4429,11 +4306,11 @@ class RecentFilesDialog(tk.Toplevel):
         x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
         y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
         self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
-        
+
         set_win_title_theme(self, dark)
         self.grab_set()
         self.wait_window()
-        
+
     def _populate(self):
         self.lb.delete(0, tk.END)
         for p in self.paths:
@@ -4444,7 +4321,7 @@ class RecentFilesDialog(tk.Toplevel):
                     self.lb.itemconfig(tk.END, foreground="#888888")
                 except tk.TclError:
                     pass
-                    
+
     def _open_selected(self):
         sel = self.lb.curselection()
         if not sel: return
@@ -4456,7 +4333,7 @@ class RecentFilesDialog(tk.Toplevel):
             return
         self.result = path
         self.destroy()
-        
+
     def _remove_selected(self):
         sel = self.lb.curselection()
         if not sel: return
@@ -4464,6 +4341,310 @@ class RecentFilesDialog(tk.Toplevel):
         if idx >= len(self.paths): return
         del self.paths[idx]
         self._populate()
+class LocalHistoryDialog(tk.Toplevel):
+    def __init__(self, parent, entries, load_content, dark=False):
+        super().__init__(parent)
+        self.title("Local History")
+        self.transient(parent)
+        self.resizable(True, True)
+        self.minsize(560, 360)
+        self.dark = dark
+        self.entries = list(entries or [])
+        self.load_content = load_content
+        self.result = None
+        c = DARK if dark else LIGHT
+        self.configure(bg=c["bg"])
+        body = tk.Frame(self, bg=c["bg"])
+        body.pack(fill="both", expand=True, padx=15, pady=(14, 4))
+        body.rowconfigure(1, weight=1)
+        body.columnconfigure(0, weight=1)
+        list_frame = tk.Frame(body, bg=c["bg"])
+        list_frame.grid(row=0, column=0, sticky="ew")
+        self.lb = tk.Listbox(
+            list_frame, bg=c["entry_bg"], fg=c["fg"],
+            selectbackground=c["active_bg"], selectforeground=c["active_fg"],
+            font=("Segoe UI", 9), activestyle="none", height=8,
+            exportselection=False, relief="flat", highlightthickness=1,
+            highlightbackground=c["entry_border"],
+        )
+        sb = ModernScrollbar(list_frame, orient=tk.VERTICAL, command=self.lb.yview)
+        sb.update_theme(c["entry_bg"], c["border"], c["active_bg"])
+        sb.pack(side="right", fill="y")
+        self.lb.configure(yscrollcommand=sb.set)
+        self.lb.pack(side="left", fill="both", expand=True)
+        preview_frame = tk.Frame(body, bg=c["bg"])
+        preview_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        preview_frame.rowconfigure(0, weight=1)
+        preview_frame.columnconfigure(0, weight=1)
+        self.preview = tk.Text(
+            preview_frame, bg=c["entry_bg"], fg=c["fg"], wrap="none",
+            font=("Consolas", 9), relief="flat", highlightthickness=1,
+            highlightbackground=c["entry_border"], state="disabled",
+            selectbackground=c["select_bg"], selectforeground=c["select_fg"],
+        )
+        psb = ModernScrollbar(preview_frame, orient=tk.VERTICAL, command=self.preview.yview)
+        psb.update_theme(c["entry_bg"], c["border"], c["active_bg"])
+        psb.grid(row=0, column=1, sticky="ns")
+        self.preview.configure(yscrollcommand=psb.set)
+        self.preview.grid(row=0, column=0, sticky="nsew")
+        btns = tk.Frame(self, bg=c["bg"])
+        btns.pack(padx=15, pady=(8, 15), fill="x")
+        btns.grid_columnconfigure(0, weight=1)
+        btns.grid_columnconfigure(1, weight=1)
+        def get_c():
+            return DARK if self.dark else LIGHT
+        btn_restore, _ = create_flat_button(btns, "Restore", self._restore_selected, get_c)
+        btn_restore.grid(row=0, column=0, sticky="ew", padx=3)
+        btn_close, _ = create_flat_button(btns, "Close", self.destroy, get_c)
+        btn_close.grid(row=0, column=1, sticky="ew", padx=3)
+        self._populate()
+        self.lb.bind("<<ListboxSelect>>", lambda e: self._show_preview())
+        self.lb.bind("<Double-Button-1>", lambda e: self._restore_selected())
+        self.lb.bind("<Return>", lambda e: self._restore_selected())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        w, h = 720, 480
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+        set_win_title_theme(self, dark)
+        try:
+            if self.entries:
+                self.lb.selection_set(0)
+                self.lb.activate(0)
+                self._show_preview()
+            self.lb.focus_set()
+        except tk.TclError:
+            pass
+        self.grab_set()
+        self.wait_window()
+    def _populate(self):
+        c = DARK if self.dark else LIGHT
+        self.lb.delete(0, tk.END)
+        if not self.entries:
+            self.lb.insert(tk.END, "(No local history)")
+            try:
+                self.lb.itemconfig(0, foreground=c["line_num_fg"])
+            except tk.TclError:
+                pass
+            return
+        for entry in self.entries:
+            try:
+                stamp = datetime.fromtimestamp(float(entry.get("ts", 0))).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                stamp = ""
+            label = str(entry.get("label", "") or "")
+            chars = entry.get("chars", 0)
+            self.lb.insert(tk.END, f"{stamp}    {label}    {chars} chars")
+    def _selected_entry(self):
+        sel = self.lb.curselection()
+        if not sel or not self.entries:
+            return None
+        idx = sel[0]
+        if 0 <= idx < len(self.entries):
+            return self.entries[idx]
+        return None
+    def _show_preview(self):
+        entry = self._selected_entry()
+        content = ""
+        if entry is not None and self.load_content is not None:
+            try:
+                content = self.load_content(entry) or ""
+            except Exception:
+                content = ""
+        try:
+            self.preview.configure(state="normal")
+            self.preview.delete("1.0", tk.END)
+            if content:
+                limit = 100000
+                if len(content) > limit:
+                    self.preview.insert("1.0", content[:limit] + "\n...")
+                else:
+                    self.preview.insert("1.0", content)
+            self.preview.configure(state="disabled")
+        except tk.TclError:
+            pass
+    def _restore_selected(self):
+        entry = self._selected_entry()
+        if entry is None:
+            return
+        self.result = entry.get("id")
+        self.destroy()
+class CommandPaletteDialog(tk.Toplevel):
+    def __init__(self, parent, entries, dark=False, on_execute=None):
+        super().__init__(parent)
+        self.title("Command Palette")
+        self.transient(parent)
+        self.resizable(True, True)
+        self.minsize(520, 280)
+        self.dark = dark
+        self.entries = list(entries)
+        self.filtered = []
+        self.on_execute = on_execute
+        c = DARK if dark else LIGHT
+        self.configure(bg=c["bg"])
+        wrap = tk.Frame(self, bg=c["bg"])
+        wrap.pack(fill="both", expand=True, padx=12, pady=12)
+        self.var = tk.StringVar(value="")
+        self.entry = tk.Entry(
+            wrap, textvariable=self.var, bg=c["entry_bg"], fg=c["fg"],
+            insertbackground=c["fg"], relief="flat", highlightthickness=1,
+            highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
+            font=("Segoe UI", 11), selectbackground=c["select_bg"], selectforeground=c["select_fg"],
+        )
+        self.entry.pack(fill="x", pady=(0, 8), ipady=6)
+        list_frame = tk.Frame(wrap, bg=c["bg"])
+        list_frame.pack(fill="both", expand=True)
+        self.lb = tk.Listbox(
+            list_frame, bg=c["entry_bg"], fg=c["fg"],
+            selectbackground=c["active_bg"], selectforeground=c["active_fg"],
+            font=("Segoe UI", 9), activestyle="none", exportselection=False,
+            selectmode=tk.SINGLE, relief="flat", highlightthickness=1,
+            highlightbackground=c["entry_border"],
+        )
+        sb = ModernScrollbar(list_frame, orient=tk.VERTICAL, command=self.lb.yview)
+        sb.update_theme(c["entry_bg"], c["border"], c["active_bg"])
+        sb.pack(side="right", fill="y")
+        self.lb.configure(yscrollcommand=sb.set)
+        self.lb.pack(side="left", fill="both", expand=True)
+        self.status_var = tk.StringVar()
+        self.status = tk.Label(
+            wrap, textvariable=self.status_var, bg=c["bg"], fg="#888888",
+            font=("Segoe UI", 8), anchor="w",
+        )
+        self.status.pack(fill="x", pady=(6, 0))
+        self.var.trace_add("write", lambda *a: self._refresh())
+        self.entry.bind("<Down>", lambda e: self._move(1))
+        self.entry.bind("<Up>", lambda e: self._move(-1))
+        self.entry.bind("<Next>", lambda e: self._move(8))
+        self.entry.bind("<Prior>", lambda e: self._move(-8))
+        self.entry.bind("<Return>", self._execute_selected)
+        self.entry.bind("<KP_Enter>", self._execute_selected)
+        self.entry.bind("<Escape>", lambda e: self._close())
+        self.lb.bind("<ButtonRelease-1>", self._on_list_click)
+        self.lb.bind("<Double-Button-1>", self._execute_selected)
+        self.lb.bind("<MouseWheel>", self._on_wheel)
+        self.bind("<Escape>", lambda e: self._close())
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        set_win_title_theme(self, dark)
+        w, h = 680, 460
+        rx, ry = parent.winfo_rootx(), parent.winfo_rooty()
+        rw, rh = parent.winfo_width(), parent.winfo_height()
+        x = rx + max(0, (rw - w) // 2)
+        y = ry + max(24, min(120, rh // 6))
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = max(0, min(x, sw - w - 12))
+        y = max(0, min(y, sh - h - 48))
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.update_idletasks()
+        self._refresh()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.after_idle(self._focus_entry)
+    def _focus_entry(self):
+        try:
+            if self.winfo_exists():
+                self.lift()
+                self.entry.focus_set()
+        except tk.TclError:
+            pass
+    def _close(self):
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+    def _entry_enabled(self, entry):
+        getter = entry.get("disabled_getter")
+        if getter is None:
+            return True
+        try:
+            return not bool(getter())
+        except Exception:
+            return False
+    def _search_triples(self):
+        return [
+            (str(e.get("label", "")), str(e.get("menu", "")), str(e.get("accel", "")))
+            for e in self.entries
+        ]
+    def _refresh(self):
+        query = self.var.get()
+        try:
+            indices = get_core().filter_commands(self._search_triples(), query)
+        except Exception:
+            indices = list(range(len(self.entries)))
+        self.filtered = [self.entries[i] for i in indices if 0 <= i < len(self.entries)]
+        self.lb.delete(0, tk.END)
+        for entry in self.filtered:
+            menu = entry.get("menu", "")
+            label = entry.get("label", "")
+            accel = entry.get("accel", "")
+            line = f"{menu}  ›  {label}"
+            if accel:
+                line += f"    {accel}"
+            self.lb.insert(tk.END, line)
+            if not self._entry_enabled(entry):
+                self.lb.itemconfig(tk.END, foreground="#888888")
+        if self.filtered:
+            self.lb.selection_set(0)
+            self.lb.activate(0)
+            self.lb.see(0)
+        self._update_status()
+    def _update_status(self):
+        total = len(self.entries)
+        shown = len(self.filtered)
+        if total == 0:
+            self.status_var.set("No commands available")
+        elif shown == 0:
+            self.status_var.set("No matching commands")
+        else:
+            self.status_var.set(f"{shown} of {total} commands")
+    def _move(self, delta):
+        n = self.lb.size()
+        if n <= 0:
+            return "break"
+        sel = self.lb.curselection()
+        idx = sel[0] if sel else (-1 if delta > 0 else 0)
+        idx = max(0, min(n - 1, idx + delta))
+        self.lb.selection_clear(0, tk.END)
+        self.lb.selection_set(idx)
+        self.lb.activate(idx)
+        self.lb.see(idx)
+        return "break"
+    def _on_list_click(self, event=None):
+        self.entry.focus_set()
+        return None
+    def _on_wheel(self, event):
+        if self.lb.size() > 0 and getattr(event, "delta", 0):
+            steps = -int(event.delta / 120)
+            if steps == 0:
+                steps = -1 if event.delta > 0 else 1
+            self.lb.yview_scroll(steps * 3, "units")
+        return "break"
+    def _execute_selected(self, event=None):
+        sel = self.lb.curselection()
+        if not sel:
+            return "break"
+        idx = sel[0]
+        if idx < 0 or idx >= len(self.filtered):
+            return "break"
+        entry = self.filtered[idx]
+        if not self._entry_enabled(entry):
+            self.status_var.set(f"Unavailable: {entry.get('label', '')}")
+            return "break"
+        self._close()
+        if self.on_execute is not None:
+            self.on_execute(entry)
+        else:
+            cmd = entry.get("command")
+            if callable(cmd):
+                cmd()
+        return "break"
 class CustomMenu(tk.Toplevel):
     def __init__(self, master, items, dark=False, x=None, y=None, owner=None):
         super().__init__(master)
@@ -4679,14 +4860,12 @@ class ModernFindDialog(tk.Toplevel):
                 elif cls == "Entry":
                     w.configure(bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
                                 highlightbackground=c["entry_border"], highlightcolor=c["active_bg"])
-                if hasattr(self, "chk_case"):
-                    self.chk_case.update_theme(dark)
-                if hasattr(self, "chk_regex"):
-                    self.chk_regex.update_theme(dark)
             except tk.TclError:
                 pass
         for child in self.winfo_children():
             refresh(child)
+        self.chk_case.update_theme(dark)
+        self.chk_regex.update_theme(dark)
         for _, fn in self.flat_buttons:
             fn()
         set_win_title_theme(self, dark)
@@ -4750,10 +4929,10 @@ class ModernFindDialog(tk.Toplevel):
         self.match_count_lbl.pack(side="right", padx=(15, 0))
         btns = tk.Frame(self, bg=c["bg"])
         btns.grid(row=4, column=0, columnspan=2, sticky="ew", padx=(pad_x, pad_x), pady=(0, pad_y*2))
-        
+
         def get_c():
             return self._get_cur_color()
-            
+
         for label, cb in [
             ("Find Previous", self.find_previous),
             ("Find Next", self.find_next),
@@ -4773,7 +4952,7 @@ class ModernFindDialog(tk.Toplevel):
 
         if x < 0:
             x = self.master_ref.winfo_rootx() + (self.master_ref.winfo_width() - w) // 2
-            
+
         self.geometry(f"{w}x{h}+{max(x,0)}+{max(y,0)}")
     def _compile(self, needle, use_re, match_case):
         key = (needle, bool(use_re), bool(match_case))
@@ -5056,7 +5235,6 @@ class ModernFindDialog(tk.Toplevel):
         if pat is None:
             return "break"
         if not self._match_list:
-            ModernMessageBox(self, "Find", "Not found", dark=self.dark)
             return "break"
         self._select_match((self._match_idx + 1) % len(self._match_list))
         return "break"
@@ -5070,7 +5248,6 @@ class ModernFindDialog(tk.Toplevel):
         if pat is None:
             return "break"
         if not self._match_list:
-            ModernMessageBox(self, "Find", "Not found", dark=self.dark)
             return "break"
         self._select_match((self._match_idx - 1) % len(self._match_list))
         return "break"
@@ -5084,7 +5261,6 @@ class ModernFindDialog(tk.Toplevel):
         if pat is None:
             return "break"
         if not self._match_list:
-            ModernMessageBox(self, "Find", "Not found", dark=self.dark)
             return "break"
         total = len(self._match_list)
         raw = self.goto_var.get().strip()
@@ -5189,8 +5365,6 @@ class ModernFindDialog(tk.Toplevel):
                 self.prepare_edit_callback()
             self._atomic_replace("1.0", tk.END, new_text)
             self._rebuild_match_list()
-        word = "occurrence" if count == 1 else "occurrences"
-        ModernMessageBox(self, "Replace", f"Replaced {count} {word}.", dark=self.dark)
         return "break"
 class FindInFilesDialog(tk.Toplevel):
     def __init__(self, master, dark=False, initial_folder="", on_open=None):
@@ -5611,311 +5785,6 @@ class AutocompletePopup(tk.Toplevel):
                                selectbackground=c["active_bg"], selectforeground=c["active_fg"])
 
 
-class FileDiffDialog(tk.Toplevel):
-    def __init__(self, parent, core, dark=False):
-        super().__init__(parent)
-        self.core = core
-        self.title("File Compare (Diff)")
-        self.geometry("1100x650")
-        self.dark = dark
-        c = DARK if dark else LIGHT
-        self.configure(bg=c["bg"])
-        self.file1_lines = []
-        self.file2_lines = []
-        self.map_a = []
-        self.map_b = []
-        self._split_ratio = 0.5
-        self._diff_blanks = []
-        self._diff_drag_x = 0
-        self._diff_drag_ratio = 0.5
-        self._diff_drag_avail = 1
-        self.bg_del = "#662222" if dark else "#ffdddd"
-        self.bg_add = "#225522" if dark else "#ddffdd"
-        self.diff_font = tkfont.Font(family="Consolas", size=10)
-
-        top_frame = tk.Frame(self, bg=c["bg"])
-        top_frame.pack(fill="x", padx=8, pady=6)
-        def get_c(): return DARK if self.dark else LIGHT
-        btn_a, _ = create_flat_button(top_frame, "Open File A", self.load_file_a, get_c)
-        btn_a.pack(side="left", padx=4)
-        btn_b, _ = create_flat_button(top_frame, "Open File B", self.load_file_b, get_c)
-        btn_b.pack(side="left", padx=4)
-        btn_cmp, _ = create_flat_button(top_frame, "Compare", self.do_diff, get_c)
-        btn_cmp.pack(side="left", padx=4)
-        self.stats_var = tk.StringVar(value="")
-        self.stats_label = tk.Label(top_frame, textvariable=self.stats_var, bg=c["bg"],
-                                    fg=c["status_fg"], font=("Segoe UI", 9), anchor="e")
-        self.stats_label.pack(side="right", padx=8)
-
-        self.body = tk.Frame(self, bg=c["bg"])
-        self.body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self.pane_a = tk.Frame(self.body, bg=c["bg"])
-        self.pane_b = tk.Frame(self.body, bg=c["bg"])
-        self.splitter = Splitter(self.body, orient="v", dark=dark,
-                                 on_drag_start=self._diff_drag_start,
-                                 on_drag=self._diff_drag,
-                                 on_drag_end=self._diff_drag_end, bg=c["bg"])
-        for pane in (self.pane_a, self.pane_b):
-            pane.rowconfigure(0, weight=1)
-            pane.columnconfigure(1, weight=1)
-
-        self.ln_a = tk.Canvas(self.pane_a, width=48, highlightthickness=0, bd=0, bg=c["line_num_bg"])
-        self.ln_a.grid(row=0, column=0, sticky="ns")
-        self.txt_a = tk.Text(self.pane_a, wrap="none", font=self.diff_font, bg=c["bg"], fg=c["fg"],
-                             insertbackground=c["insert"], selectbackground=c["select_bg"],
-                             selectforeground=c["select_fg"], relief="flat", highlightthickness=0,
-                             padx=6, pady=4)
-        self.txt_a.grid(row=0, column=1, sticky="nsew")
-
-        def on_scroll_a(first, last):
-            self.sb_a.set(first, last)
-            self._draw_diff_gutter("a")
-            if not getattr(self.sb_b, "is_dragging", False):
-                self.txt_b.yview_moveto(first)
-                self.sb_b.set(*self.txt_b.yview())
-                self._draw_diff_gutter("b")
-
-        self.sb_a = ModernScrollbar(self.pane_a, orient=tk.VERTICAL, command=self.txt_a.yview)
-        self.sb_a.update_theme(c["bg"], c["border"], c["active_bg"])
-        self.sb_a.grid(row=0, column=2, sticky="ns")
-        self.txt_a.configure(yscrollcommand=on_scroll_a)
-        self.txt_a.bind("<Configure>", lambda e: self.after_idle(lambda: self._draw_diff_gutter("a")))
-
-        self.ln_b = tk.Canvas(self.pane_b, width=48, highlightthickness=0, bd=0, bg=c["line_num_bg"])
-        self.ln_b.grid(row=0, column=0, sticky="ns")
-        self.txt_b = tk.Text(self.pane_b, wrap="none", font=self.diff_font, bg=c["bg"], fg=c["fg"],
-                             insertbackground=c["insert"], selectbackground=c["select_bg"],
-                             selectforeground=c["select_fg"], relief="flat", highlightthickness=0,
-                             padx=6, pady=4)
-        self.txt_b.grid(row=0, column=1, sticky="nsew")
-
-        def on_scroll_b(first, last):
-            self.sb_b.set(first, last)
-            self._draw_diff_gutter("b")
-            if not getattr(self.sb_a, "is_dragging", False):
-                self.txt_a.yview_moveto(first)
-                self.sb_a.set(*self.txt_a.yview())
-                self._draw_diff_gutter("a")
-
-        self.sb_b = ModernScrollbar(self.pane_b, orient=tk.VERTICAL, command=self.txt_b.yview)
-        self.sb_b.update_theme(c["bg"], c["border"], c["active_bg"])
-        self.sb_b.grid(row=0, column=2, sticky="ns")
-        self.txt_b.configure(yscrollcommand=on_scroll_b)
-        self.txt_b.bind("<Configure>", lambda e: self.after_idle(lambda: self._draw_diff_gutter("b")))
-
-        self.txt_a.tag_configure("del_line", background=self.bg_del)
-        self.txt_b.tag_configure("add_line", background=self.bg_add)
-
-        self.body.bind("<Configure>", self._layout_panes)
-        self.after(30, self._layout_panes)
-
-        self.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{max(x,0)}+{max(y,0)}")
-        set_win_title_theme(self, dark)
-
-    def _layout_panes(self, event=None):
-        try:
-            w = self.body.winfo_width()
-            h = self.body.winfo_height()
-        except tk.TclError:
-            return
-        if w <= 4 or h <= 4:
-            return
-        sw = Splitter.THICKNESS
-        avail = max(0, w - sw)
-        lw = int(avail * self._split_ratio)
-        if avail > 240:
-            lw = max(100, min(avail - 100, lw))
-        else:
-            lw = max(0, min(avail, lw))
-        self.pane_a.place(x=0, y=0, width=lw, height=h)
-        self.splitter.place(x=lw, y=0, width=sw, height=h)
-        self.pane_b.place(x=lw + sw, y=0, width=max(0, avail - lw), height=h)
-
-    def _diff_drag_start(self, event):
-        self._diff_drag_x = event.x_root
-        self._diff_drag_ratio = self._split_ratio
-        try:
-            self._diff_drag_avail = max(1, self.body.winfo_width() - Splitter.THICKNESS)
-        except tk.TclError:
-            self._diff_drag_avail = 1
-        c = DARK if self.dark else LIGHT
-        self._diff_blanks = []
-        for pane in (self.pane_a, self.pane_b):
-            blank = tk.Frame(pane, bg=c["bg"])
-            blank.place(x=0, y=0, relwidth=1, relheight=1)
-            blank.lift()
-            self._diff_blanks.append(blank)
-
-    def _diff_drag(self, event):
-        dx = event.x_root - self._diff_drag_x
-        lw = self._diff_drag_ratio * self._diff_drag_avail + dx
-        if self._diff_drag_avail > 240:
-            lw = max(100, min(self._diff_drag_avail - 100, lw))
-        else:
-            lw = max(0, min(self._diff_drag_avail, lw))
-        self._split_ratio = lw / self._diff_drag_avail if self._diff_drag_avail else 0.5
-        self._layout_panes()
-
-    def _diff_drag_end(self, event):
-        for b in self._diff_blanks:
-            try: b.destroy()
-            except Exception: pass
-        self._diff_blanks = []
-        self._layout_panes()
-        try:
-            self.update_idletasks()
-        except tk.TclError:
-            pass
-        self._draw_diff_gutter("a")
-        self._draw_diff_gutter("b")
-
-    def _update_gutter_widths(self):
-        max_a = max([n for n in self.map_a if n], default=1)
-        max_b = max([n for n in self.map_b if n], default=1)
-        wa = max(48, self.diff_font.measure(str(max_a)) + 24)
-        wb = max(48, self.diff_font.measure(str(max_b)) + 24)
-        try:
-            self.ln_a.configure(width=wa)
-            self.ln_b.configure(width=wb)
-        except tk.TclError:
-            pass
-
-    def _draw_diff_gutter(self, side):
-        if side == "a":
-            ln, txt, nums = self.ln_a, self.txt_a, self.map_a
-        else:
-            ln, txt, nums = self.ln_b, self.txt_b, self.map_b
-        c = DARK if self.dark else LIGHT
-        try:
-            ln.delete("all")
-            top_line = int(txt.index("@0,0").split(".")[0])
-            bot_line = int(txt.index(f"@0,{max(1, txt.winfo_height())}").split(".")[0]) + 1
-            w = int(float(ln.cget("width")))
-            ln_h = max(1, ln.winfo_height())
-        except (tk.TclError, ValueError, IndexError):
-            return
-        for line in range(top_line, bot_line + 1):
-            if line - 1 >= len(nums):
-                break
-            if line - 1 < 0:
-                continue
-            num = nums[line - 1]
-            if num is None:
-                continue
-            try:
-                dline = txt.dlineinfo(f"{line}.0")
-            except tk.TclError:
-                continue
-            if dline is None:
-                continue
-            y, height = dline[1], dline[3]
-            ln.create_text(w - 8, y + height // 2, anchor="e", text=str(num),
-                           fill=c["line_num_fg"], font=self.diff_font)
-        ln.create_line(w - 1, 0, w - 1, ln_h, fill=c["border"], width=1)
-
-    def _read_file_lines(self, path):
-        content = self.core.read_file(path)[0]
-        if content is None:
-            raise OSError(f"Failed to read file: {path}")
-        content = content.replace("\r\n", "\n").replace("\r", "\n")
-        return content.splitlines()
-
-    def load_file_a(self):
-        path = filedialog.askopenfilename(title="Select File A", filetypes=FILE_TYPES)
-        if not path: return
-        try:
-            self.file1_lines = self._read_file_lines(path)
-        except Exception as e:
-            ModernMessageBox(self, "Error", str(e), dark=self.dark)
-            return
-        self.txt_a.delete("1.0", tk.END)
-        self.txt_a.insert("1.0", "\n".join(self.file1_lines))
-        self.txt_a.yview_moveto(0.0)
-        self.map_a = list(range(1, len(self.file1_lines) + 1))
-        self.stats_var.set("")
-        self._update_gutter_widths()
-        self._draw_diff_gutter("a")
-
-    def load_file_b(self):
-        path = filedialog.askopenfilename(title="Select File B", filetypes=FILE_TYPES)
-        if not path: return
-        try:
-            self.file2_lines = self._read_file_lines(path)
-        except Exception as e:
-            ModernMessageBox(self, "Error", str(e), dark=self.dark)
-            return
-        self.txt_b.delete("1.0", tk.END)
-        self.txt_b.insert("1.0", "\n".join(self.file2_lines))
-        self.txt_b.yview_moveto(0.0)
-        self.map_b = list(range(1, len(self.file2_lines) + 1))
-        self.stats_var.set("")
-        self._update_gutter_widths()
-        self._draw_diff_gutter("b")
-
-    def _set_diff_stats(self, stats):
-        if not isinstance(stats, dict):
-            self.stats_var.set("")
-            return
-        added = int(stats.get("added", 0))
-        deleted = int(stats.get("deleted", 0))
-        modified = int(stats.get("modified", 0))
-        hunks = int(stats.get("hunks", 0))
-        lines_a = int(stats.get("lines_a", 0))
-        lines_b = int(stats.get("lines_b", 0))
-        similarity = float(stats.get("similarity", 100.0))
-        if added == 0 and deleted == 0 and modified == 0:
-            self.stats_var.set(
-                f"Identical   Lines: {lines_a} -> {lines_b}   Similarity: {similarity:.1f}%"
-            )
-        else:
-            self.stats_var.set(
-                f"Added: {added}   Deleted: {deleted}   Modified: {modified}   "
-                f"Changes: {hunks}   Lines: {lines_a} -> {lines_b}   Similarity: {similarity:.1f}%"
-            )
-
-    def _apply_diff_view(self, view):
-        self.txt_a.delete("1.0", tk.END)
-        self.txt_b.delete("1.0", tk.END)
-        del_ranges = view.get("del_ranges") or []
-        add_ranges = view.get("add_ranges") or []
-        self.txt_a.insert("1.0", view.get("a_text", ""))
-        self.txt_b.insert("1.0", view.get("b_text", ""))
-        try:
-            for s, e in del_ranges:
-                self.txt_a.tag_add("del_line", f"{int(s)}.0", f"{int(e)}.0")
-            for s, e in add_ranges:
-                self.txt_b.tag_add("add_line", f"{int(s)}.0", f"{int(e)}.0")
-        except tk.TclError:
-            pass
-        self.map_a = list(view.get("map_a") or [])
-        self.map_b = list(view.get("map_b") or [])
-        self._set_diff_stats(view.get("stats"))
-        self.txt_a.yview_moveto(0.0)
-        self.txt_b.yview_moveto(0.0)
-        self._update_gutter_widths()
-        self.after_idle(lambda: (self._draw_diff_gutter("a"), self._draw_diff_gutter("b")))
-
-    def do_diff(self):
-        self.txt_a.delete("1.0", tk.END)
-        self.txt_b.delete("1.0", tk.END)
-        text_a = "\n".join(self.file1_lines)
-        text_b = "\n".join(self.file2_lines)
-        view = None
-        try:
-            view = self.core.diff_view(text_a, text_b)
-        except Exception:
-            view = None
-        if not isinstance(view, dict) or "a_text" not in view or "b_text" not in view or \
-                "map_a" not in view or "map_b" not in view or "stats" not in view:
-            self.stats_var.set("Comparison failed")
-            ModernMessageBox(self, "Error", "Failed to compare files.", dark=self.dark)
-            return
-        self._apply_diff_view(view)
-
-
 IGNORED_DIRS = {
     ".git", ".svn", ".hg", ".bzr",
     "__pycache__", "node_modules", ".venv", "venv",
@@ -5923,1691 +5792,6 @@ IGNORED_DIRS = {
 }
 
 
-BINARY_INSPECT_SPAN = 16
-BINARY_MAGIC_SIGNATURES = (
-    (b"\x89PNG\r\n\x1a\n", "PNG image"),
-    (b"\xff\xd8\xff", "JPEG image"),
-    (b"GIF87a", "GIF image"),
-    (b"GIF89a", "GIF image"),
-    (b"BM", "BMP image"),
-    (b"II*\x00", "TIFF image"),
-    (b"MM\x00*", "TIFF image"),
-    (b"\x00\x00\x01\x00", "ICO icon"),
-    (b"%PDF-", "PDF document"),
-    (b"PK\x03\x04", "ZIP archive"),
-    (b"PK\x05\x06", "ZIP archive (empty)"),
-    (b"PK\x07\x08", "ZIP archive (spanned)"),
-    (b"7z\xbc\xaf\x27\x1c", "7-Zip archive"),
-    (b"Rar!\x1a\x07", "RAR archive"),
-    (b"\x1f\x8b", "GZIP compressed"),
-    (b"BZh", "BZIP2 compressed"),
-    (b"\xfd7zXZ\x00", "XZ compressed"),
-    (b"\x28\xb5\x2f\xfd", "Zstandard compressed"),
-    (b"OggS", "OGG media"),
-    (b"fLaC", "FLAC audio"),
-    (b"ID3", "MP3 audio (ID3)"),
-    (b"SQLite format 3\x00", "SQLite database"),
-    (b"\x7fELF", "ELF executable"),
-    (b"\xca\xfe\xba\xbe", "Java class / Mach-O fat binary"),
-    (b"\xfe\xed\xfa\xce", "Mach-O executable"),
-    (b"\xfe\xed\xfa\xcf", "Mach-O executable"),
-    (b"\xce\xfa\xed\xfe", "Mach-O executable"),
-    (b"\xcf\xfa\xed\xfe", "Mach-O executable"),
-    (b"\x00asm", "WebAssembly module"),
-    (b"regf", "Windows registry hive"),
-    (b"L\x00\x00\x00\x01\x14\x02\x00", "Windows shortcut (.lnk)"),
-    (b"wOFF", "WOFF font"),
-    (b"wOF2", "WOFF2 font"),
-    (b"OTTO", "OpenType font"),
-    (b"\x00\x01\x00\x00\x00", "TrueType font"),
-    (b"\x1aE\xdf\xa3", "Matroska / WebM media"),
-)
-def detect_binary_format(data):
-    if not data:
-        return "Empty file"
-    head = bytes(data[:64])
-    if head.startswith(b"\xef\xbb\xbf"):
-        return "UTF-8 text (BOM)"
-    if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        return "UTF-32 text"
-    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return "UTF-16 text"
-    if head.startswith(b"MZ"):
-        return "Windows executable (MZ/PE)"
-    for sig, label in BINARY_MAGIC_SIGNATURES:
-        if head.startswith(sig):
-            return label
-    if len(head) >= 12 and head[:4] == b"RIFF":
-        kind = head[8:12]
-        if kind == b"WEBP":
-            return "WebP image"
-        if kind == b"WAVE":
-            return "WAV audio"
-        if kind == b"AVI ":
-            return "AVI video"
-        return "RIFF container"
-    if len(head) >= 12 and head[4:8] == b"ftyp":
-        brand = head[8:12]
-        if brand in (b"heic", b"heix", b"mif1", b"msf1"):
-            return "HEIF image"
-        if brand in (b"avif", b"avis"):
-            return "AVIF image"
-        return "MP4 / ISO media"
-    sample = head[:64]
-    if sample:
-        text_bytes = sum(1 for b in sample if 32 <= b < 127 or b in (9, 10, 13))
-        if text_bytes / len(sample) >= 0.9:
-            return "Text data"
-    return "Binary data"
-def binary_entropy(data):
-    n = len(data)
-    if n <= 0:
-        return 0.0
-    counts = [0] * 256
-    for b in data:
-        counts[b & 0xFF] += 1
-    entropy = 0.0
-    for count in counts:
-        if count:
-            p = count / n
-            entropy -= p * math.log2(p)
-    return entropy
-def format_byte_size(size):
-    size = max(0, int(size))
-    if size < 1024:
-        return f"{size:,} bytes"
-    units = ("KB", "MB", "GB", "TB", "PB")
-    value = float(size)
-    index = -1
-    while value >= 1024.0 and index < len(units) - 1:
-        value /= 1024.0
-        index += 1
-    return f"{size:,} bytes ({value:.1f} {units[index]})"
-def _binary_sanitize_text(text, limit=32):
-    out = []
-    for ch in text:
-        code = ord(ch)
-        if ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif code < 32 or code == 127:
-            out.append(f"\\x{code:02X}")
-        elif code == 0xFEFF:
-            out.append("\\uFEFF")
-        elif 0xD800 <= code <= 0xDFFF:
-            out.append("?")
-        elif code < 127 or code >= 160:
-            out.append(ch)
-        else:
-            out.append(f"\\x{code:02X}")
-        if len(out) >= limit:
-            out.append("…")
-            break
-    return "".join(out) if out else "(empty)"
-def _binary_decode_ascii(data, limit=32):
-    if not data:
-        return "--"
-    out = []
-    for b in data:
-        if 32 <= b < 127 or 160 <= b <= 255:
-            out.append(chr(b))
-        elif b == 9:
-            out.append("\\t")
-        elif b == 10:
-            out.append("\\n")
-        elif b == 13:
-            out.append("\\r")
-        else:
-            out.append(f"\\x{b:02X}")
-        if len(out) >= limit:
-            out.append("…")
-            break
-    return "".join(out)
-def _binary_decode_text(data, codec_name, align=1, limit=32):
-    if not data:
-        return "--"
-    usable = data[:max(0, (len(data) // align) * align)]
-    if not usable:
-        return "--"
-    try:
-        decoder = codecs.getincrementaldecoder(codec_name)(errors="replace")
-        text = decoder.decode(usable, final=False)
-    except Exception:
-        try:
-            text = usable.decode(codec_name, errors="replace")
-        except Exception:
-            return "--"
-    if not text:
-        try:
-            text = usable.decode(codec_name, errors="replace")
-        except Exception:
-            return "--"
-        if not text:
-            return "--"
-    return _binary_sanitize_text(text, limit)
-def _binary_fmt_float(value, digits=0):
-    if value is None:
-        return "--"
-    if math.isnan(value):
-        return "NaN"
-    if math.isinf(value):
-        return "Infinity" if value > 0 else "-Infinity"
-    if value == 0.0:
-        return "0"
-    text = repr(float(value))
-    if text.endswith(".0"):
-        text = text[:-2]
-    return text
-def _binary_float_bits(data, n, endian, kind):
-    if len(data) < n:
-        return "--"
-    chunk = bytes(data[:n])
-    fmt_prefix = "<" if endian == "little" else ">"
-    try:
-        if kind == "f16":
-            value = struct.unpack(fmt_prefix + "e", chunk)[0]
-            digits = 7
-        elif kind == "bf16":
-            raw = int.from_bytes(chunk, endian)
-            value = struct.unpack("<f", struct.pack("<I", raw << 16))[0]
-            digits = 9
-        elif kind == "f32":
-            value = struct.unpack(fmt_prefix + "f", chunk)[0]
-            digits = 9
-        else:
-            value = struct.unpack(fmt_prefix + "d", chunk)[0]
-            digits = 12
-    except (struct.error, OverflowError, ValueError):
-        return "--"
-    return _binary_fmt_float(value, digits)
-def _binary_int(data, n, endian, signed):
-    if len(data) < n:
-        return "--"
-    return str(int.from_bytes(bytes(data[:n]), endian, signed=signed))
-def _binary_decode_uleb128(data):
-    if not data:
-        return None, 0
-    result = 0
-    shift = 0
-    for index, b in enumerate(data[:10]):
-        result |= (b & 0x7F) << shift
-        if not (b & 0x80):
-            return result, index + 1
-        shift += 7
-    return None, 0
-def _binary_decode_sleb128(data):
-    if not data:
-        return None, 0
-    result = 0
-    shift = 0
-    for index, b in enumerate(data[:10]):
-        result |= (b & 0x7F) << shift
-        shift += 7
-        if not (b & 0x80):
-            if b & 0x40:
-                result |= -(1 << shift)
-            return result, index + 1
-    return None, 0
-def _format_leb128(value, consumed):
-    if value is None:
-        return "--"
-    suffix = "byte" if consumed == 1 else "bytes"
-    return f"{value}  ({consumed} {suffix})"
-def format_binary_guid(data):
-    if len(data) < 16:
-        return "--"
-    try:
-        d1, d2, d3 = struct.unpack("<IHH", bytes(data[:8]))
-    except struct.error:
-        return "--"
-    tail = bytes(data[8:16])
-    return f"{{{d1:08X}-{d2:04X}-{d3:04X}-{tail[:2].hex().upper()}-{tail[2:].hex().upper()}}}"
-def build_binary_inspector_sections(buf, offset=0, total_size=None, file_type=None,
-                                    modified_text="", header_hex=""):
-    buf = bytes(buf or b"")
-    offset = max(0, int(offset))
-    if total_size is None:
-        total_size = offset + len(buf)
-    total_size = max(0, int(total_size))
-    rows = []
-    def section(title):
-        rows.append(("section", str(title), ""))
-    def row(label, value):
-        rows.append(("row", str(label), "--" if value is None or value == "" else str(value)))
-    width = max(8, len(f"{max(0, total_size - 1):X}")) if total_size > 0 else 8
-    section("Cursor")
-    row("Offset", f"0x{offset:0{width}X}  ({offset:,})")
-    if total_size <= 0:
-        row("Position", "Empty file")
-        row("Index", "0 / 0")
-    elif offset >= total_size:
-        row("Position", "End of file")
-        row("Index", f"{total_size:,} / {total_size:,}")
-    else:
-        row("Position", f"Row {offset // 16 + 1}, Col {offset % 16 + 1}")
-        row("Index", f"{offset + 1:,} / {total_size:,}")
-    section("Value")
-    b0 = buf[0] if buf else None
-    row("Hex", f"0x{b0:02X}" if b0 is not None else "--")
-    row("Binary", f"{b0:08b}" if b0 is not None else "--")
-    row("Octal", format(b0, "o") if b0 is not None else "--")
-    row("uint8", str(b0) if b0 is not None else "--")
-    row("int8", str(b0 - 256 if b0 >= 128 else b0) if b0 is not None else "--")
-    for bits, n in ((16, 2), (24, 3), (32, 4), (64, 8)):
-        for signed, prefix in ((False, "uint"), (True, "int")):
-            for endian, tag in (("little", "LE"), ("big", "BE")):
-                row(f"{prefix}{bits} {tag}", _binary_int(buf, n, endian, signed))
-    for label, decoder in (("ULEB128", _binary_decode_uleb128), ("SLEB128", _binary_decode_sleb128)):
-        value, consumed = decoder(buf)
-        row(label, _format_leb128(value, consumed))
-    for kind, label in (("f16", "float16"), ("bf16", "bfloat16"), ("f32", "float32"), ("f64", "float64")):
-        n = 2 if kind in ("f16", "bf16") else (4 if kind == "f32" else 8)
-        for endian, tag in (("little", "LE"), ("big", "BE")):
-            row(f"{label} {tag}", _binary_float_bits(buf, n, endian, kind))
-    row("GUID", format_binary_guid(buf))
-    section("Text")
-    row("ASCII", _binary_decode_ascii(buf))
-    row("UTF-8", _binary_decode_text(buf, "utf-8"))
-    row("UTF-16 LE", _binary_decode_text(buf, "utf-16-le", align=2))
-    row("UTF-16 BE", _binary_decode_text(buf, "utf-16-be", align=2))
-    row("UTF-32 LE", _binary_decode_text(buf, "utf-32-le", align=4))
-    row("UTF-32 BE", _binary_decode_text(buf, "utf-32-be", align=4))
-    row("GB18030", _binary_decode_text(buf, "gb18030"))
-    row("BIG5", _binary_decode_text(buf, "big5"))
-    row("Shift-JIS", _binary_decode_text(buf, "shift_jis"))
-    row("EUC-KR", _binary_decode_text(buf, "cp949"))
-    row("Windows-1252", _binary_decode_text(buf, "windows-1252"))
-    section("File")
-    row("Type", file_type or ("Empty file" if total_size <= 0 else "Binary data"))
-    row("Size", format_byte_size(total_size))
-    row("Modified", modified_text or "--")
-    row("Header", header_hex or "--")
-    return rows
-class BinaryEditorWindow(tk.Toplevel):
-    BPR = 16
-    def __init__(self, parent, path=None, dark=False, on_close=None, on_saved=None):
-        super().__init__(parent)
-        self.parent = parent
-        self.dark = bool(dark)
-        self.on_close = on_close
-        self.on_saved = on_saved
-        self.path = None
-        self.modified = False
-        self.size = 0
-        self.sel_offset = 0
-        self.sel_nibble = 0
-        self.active_col = "hex"
-        self.top_row = 0
-        self._visible_rows = 1
-        self._flat_buttons = []
-        self._closed_notified = False
-        self.load_ok = True
-        self._file_type = "Empty file"
-        self._file_header_hex = "--"
-        self._file_modified_text = "--"
-        self._profile_dirty = True
-        self._inspector_rows = []
-        self._inspector_window = None
-        self.find_mode = "hex"
-        self.matches = []
-        self.match_len = 0
-        self.match_index = -1
-        self._match_key = None
-        self._font = tkfont.Font(family="Consolas", size=11)
-        self._char_w = self._font.measure("0")
-        self._line_h = self._font.metrics("linespace") + 6
-        self._offset_chars = 8
-        self._core = get_core()
-        self._handle = self._core.binary_create()
-        if not self._handle:
-            self.load_ok = False
-            self.after_idle(self.destroy)
-            return
-        self._build_ui()
-        self.protocol("WM_DELETE_WINDOW", self._on_window_close)
-        self.bind("<Control-s>", self._event_ctrl_s)
-        self.bind("<Control-S>", self._event_ctrl_s)
-        self.bind("<Control-z>", self._event_undo)
-        self.bind("<Control-Z>", self._event_redo)
-        self.bind("<Control-y>", self._event_redo)
-        self.bind("<Control-Y>", self._event_redo)
-        self.bind("<F3>", self._event_find_next)
-        self.bind("<Shift-F3>", self._event_find_prev)
-        self.bind("<MouseWheel>", self._on_window_mousewheel, add="+")
-        self.update_idletasks()
-        sw, sh = parent.winfo_screenwidth(), parent.winfo_screenheight()
-        w = max(900, min(1160, sw - 80))
-        h = max(460, min(680, sh - 120))
-        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
-        self.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
-        self.minsize(min(980, max(760, sw - 40)), min(480, max(360, sh - 80)))
-        set_win_title_theme(self, self.dark)
-        if path:
-            if not self.load_path(path):
-                self.load_ok = False
-                self.after_idle(self.destroy)
-        else:
-            self._update_title()
-            self._redraw()
-            self._update_status()
-
-    @property
-    def data(self):
-        if not getattr(self, "_handle", None):
-            return bytearray()
-        try:
-            return bytearray(self._core.binary_get_data(self._handle))
-        except Exception:
-            return bytearray()
-
-    def _make_button(self, parent, text, command):
-        btn, apply_style = create_flat_button(
-            parent, text, command, lambda: DARK if self.dark else LIGHT
-        )
-        self._flat_buttons.append(apply_style)
-        return btn
-
-    def _build_ui(self):
-        c = DARK if self.dark else LIGHT
-        self.configure(bg=c["bg"])
-        self.toolbar = tk.Frame(self, bg=c["bg"])
-        self.toolbar.pack(fill="x", padx=8, pady=(8, 4))
-        for label, cmd in (
-            ("Open...", self.open_dialog),
-            ("Save", self.save),
-            ("Save As...", self.save_as),
-            ("Undo", self.undo),
-            ("Redo", self.redo),
-            ("Insert Byte", self._insert_byte),
-            ("Delete Byte", self._delete_byte),
-            ("File Info...", self.show_file_info),
-        ):
-            btn = self._make_button(self.toolbar, label, cmd)
-            btn.pack(side="left", padx=2)
-
-        self.navbar = tk.Frame(self, bg=c["bg"])
-        self.navbar.pack(fill="x", padx=8, pady=(0, 4))
-        self.offset_label = tk.Label(
-            self.navbar, text="Offset:", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9)
-        )
-        self.offset_label.pack(side="left", padx=(0, 4))
-        self.offset_var = tk.StringVar(value="00000000")
-        self.offset_entry = tk.Entry(
-            self.navbar, textvariable=self.offset_var, width=12,
-            bg=c["entry_bg"], fg=c["fg"], insertbackground=c["insert"],
-            relief="flat", highlightthickness=1,
-            highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
-            font=("Consolas", 10),
-        )
-        self.offset_entry.pack(side="left", padx=2)
-        self.offset_entry.bind("<Return>", self._event_goto_offset)
-        self.go_btn = self._make_button(self.navbar, "Go", self._goto_offset_entry)
-        self.go_btn.pack(side="left", padx=2)
-
-        self.findbar = tk.Frame(self, bg=c["bg"])
-        self.findbar.pack(fill="x", padx=8, pady=(0, 6))
-        self.find_label = tk.Label(
-            self.findbar, text="Find:", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9)
-        )
-        self.find_label.pack(side="left", padx=(0, 4))
-        self.find_var = tk.StringVar(value="")
-        self.find_entry = tk.Entry(
-            self.findbar, textvariable=self.find_var, width=26,
-            bg=c["entry_bg"], fg=c["fg"], insertbackground=c["insert"],
-            relief="flat", highlightthickness=1,
-            highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
-            font=("Consolas", 10),
-        )
-        self.find_entry.pack(side="left", padx=2)
-        self.find_entry.bind("<Return>", self._event_find_next)
-        self.find_mode_btn = self._make_button(self.findbar, "Hex", self._toggle_find_mode)
-        self.find_mode_btn.pack(side="left", padx=2)
-        self.find_next_btn = self._make_button(self.findbar, "Find Next", self._find_next)
-        self.find_next_btn.pack(side="left", padx=2)
-        self.find_prev_btn = self._make_button(self.findbar, "Find Prev", self._find_prev)
-        self.find_prev_btn.pack(side="left", padx=2)
-        self.replace_label = tk.Label(
-            self.findbar, text="Replace:", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9)
-        )
-        self.replace_label.pack(side="left", padx=(10, 4))
-        self.replace_var = tk.StringVar(value="")
-        self.replace_entry = tk.Entry(
-            self.findbar, textvariable=self.replace_var, width=22,
-            bg=c["entry_bg"], fg=c["fg"], insertbackground=c["insert"],
-            relief="flat", highlightthickness=1,
-            highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
-            font=("Consolas", 10),
-        )
-        self.replace_entry.pack(side="left", padx=2)
-        self.replace_entry.bind("<Return>", self._event_replace_all)
-        self.replace_all_btn = self._make_button(self.findbar, "Replace All", self._replace_all)
-        self.replace_all_btn.pack(side="left", padx=2)
-
-        self.status_frame = tk.Frame(self, bg=c["status_bg"])
-        self.status_frame.pack(fill="x", side="bottom")
-        self.status_label = tk.Label(
-            self.status_frame, text="", bg=c["status_bg"], fg=c["status_fg"],
-            font=("Consolas", 9), anchor="w"
-        )
-        self.status_label.pack(side="left", padx=10, pady=4)
-        self.match_label = tk.Label(
-            self.status_frame, text="", bg=c["status_bg"], fg=c["status_fg"],
-            font=("Consolas", 9), anchor="e"
-        )
-        self.match_label.pack(side="right", padx=10, pady=4)
-
-        self.viewer = tk.Frame(self, bg=c["bg"])
-        self.viewer.pack(fill="both", expand=True, padx=8, pady=(0, 4))
-        self.viewer.rowconfigure(0, weight=1)
-        self.viewer.columnconfigure(0, weight=1)
-        self.canvas = tk.Canvas(
-            self.viewer, bg=c["bg"], highlightthickness=0, bd=0,
-            takefocus=1, cursor="xterm"
-        )
-        self.canvas.grid(row=0, column=0, sticky="nsew")
-        self.vbar = ModernScrollbar(self.viewer, orient=tk.VERTICAL, command=self._hex_yview)
-        self.vbar.update_theme(c["bg"], c["border"], c["active_bg"])
-        self.vbar.grid(row=0, column=1, sticky="ns")
-        self.canvas.bind("<Configure>", lambda e: self._redraw())
-        self.canvas.bind("<Button-1>", self._on_canvas_click)
-        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
-        self.canvas.bind("<Key>", self._on_key)
-        self.vbar.bind("<MouseWheel>", self._on_mousewheel, add="+")
-        self.viewer.bind("<Configure>", self._on_viewer_configure, add="+")
-        self._build_inspector(c)
-
-    def _build_inspector(self, c):
-        self.inspector_width = 328
-        self._inspector_drag = None
-        self._inspector_drag_blanks = []
-        self.inspector_splitter = Splitter(
-            self.viewer, orient="v", dark=self.dark, bg=c["bg"],
-            on_drag_start=self._on_inspector_split_start,
-            on_drag=self._on_inspector_split_drag,
-            on_drag_end=self._on_inspector_split_end,
-        )
-        self.inspector_splitter.grid(row=0, column=2, sticky="ns")
-        self.inspector_splitter.bind("<Double-Button-1>", self._reset_inspector_width)
-        self.inspector_frame = tk.Frame(
-            self.viewer, bg=c["entry_bg"], width=self.inspector_width,
-            highlightthickness=1, highlightbackground=c["border"],
-            highlightcolor=c["border"]
-        )
-        self.inspector_frame.grid(row=0, column=3, sticky="ns")
-        self.inspector_frame.grid_propagate(False)
-        self.inspector_frame.pack_propagate(False)
-        self.inspector_header = tk.Frame(self.inspector_frame, bg=c["entry_bg"])
-        self.inspector_header.pack(fill="x", padx=12, pady=(10, 4))
-        self.inspector_title = tk.Label(
-            self.inspector_header, text="Data Inspector", bg=c["entry_bg"],
-            fg=c["fg"], font=("Segoe UI", 10, "bold"), anchor="w"
-        )
-        self.inspector_title.pack(side="left")
-        body = tk.Frame(self.inspector_frame, bg=c["entry_bg"])
-        self.inspector_body = body
-        body.pack(fill="both", expand=True)
-        self.inspector_canvas = tk.Canvas(
-            body, bg=c["entry_bg"], highlightthickness=0, bd=0, takefocus=0
-        )
-        self.inspector_vbar = ModernScrollbar(
-            body, orient=tk.VERTICAL, command=self.inspector_canvas.yview
-        )
-        self.inspector_vbar.update_theme(c["entry_bg"], c["border"], c["active_bg"])
-        self.inspector_vbar.pack(side="right", fill="y")
-        self.inspector_canvas.pack(side="left", fill="both", expand=True)
-        self.inspector_canvas.configure(yscrollcommand=self.inspector_vbar.set)
-        self.inspector_inner = tk.Frame(self.inspector_canvas, bg=c["entry_bg"])
-        self._inspector_window = self.inspector_canvas.create_window(
-            (0, 0), window=self.inspector_inner, anchor="nw"
-        )
-        for widget in (
-            self.inspector_frame, self.inspector_header, self.inspector_title,
-            self.inspector_body, self.inspector_canvas, self.inspector_vbar,
-            self.inspector_inner,
-        ):
-            self._bind_inspector_wheel(widget)
-        self.inspector_canvas.bind("<Configure>", self._on_inspector_canvas_configure)
-        self.inspector_inner.bind("<Configure>", self._on_inspector_inner_configure)
-        self._inspector_rows = []
-        sections = build_binary_inspector_sections(b"", 0, 0, "Empty file", "--", "--")
-        row_index = 0
-        for kind, label, value in sections:
-            if kind == "section":
-                lbl = tk.Label(
-                    self.inspector_inner, text=label.upper(), bg=c["entry_bg"],
-                    fg=c["line_num_fg"], font=("Segoe UI", 8, "bold"),
-                    anchor="w", justify="left"
-                )
-                lbl.grid(row=row_index, column=0, columnspan=2, sticky="w",
-                         padx=(12, 8), pady=(10 if row_index else 4, 2))
-                self._bind_inspector_wheel(lbl)
-                self._inspector_rows.append(("section", label, lbl, None))
-            else:
-                name_lbl = tk.Label(
-                    self.inspector_inner, text=label, bg=c["entry_bg"],
-                    fg=c["line_num_fg"], font=("Segoe UI", 9),
-                    anchor="nw", justify="left"
-                )
-                val_lbl = tk.Label(
-                    self.inspector_inner, text=value, bg=c["entry_bg"],
-                    fg=c["fg"], font=("Consolas", 9),
-                    anchor="nw", justify="left"
-                )
-                name_lbl.grid(row=row_index, column=0, sticky="nw", padx=(12, 8), pady=1)
-                val_lbl.grid(row=row_index, column=1, sticky="nw", padx=(0, 10), pady=1)
-                self._bind_inspector_wheel(name_lbl)
-                self._bind_inspector_wheel(val_lbl)
-                self._inspector_rows.append(("row", label, name_lbl, val_lbl))
-            row_index += 1
-        self.inspector_inner.columnconfigure(0, minsize=94)
-        self.inspector_inner.columnconfigure(1, weight=1)
-
-    def _bind_inspector_wheel(self, widget):
-        try:
-            widget.bind("<MouseWheel>", self._on_inspector_mousewheel, add="+")
-        except tk.TclError:
-            pass
-
-    def _widget_path(self, widget):
-        if widget is None:
-            return ""
-        try:
-            return str(widget)
-        except Exception:
-            return ""
-
-    def _widget_in_inspector(self, widget):
-        frame = getattr(self, "inspector_frame", None)
-        if frame is None or widget is None:
-            return False
-        path = self._widget_path(widget)
-        frame_path = self._widget_path(frame)
-        return bool(frame_path) and (path == frame_path or path.startswith(frame_path + "."))
-
-    def _widget_in_hex_area(self, widget):
-        if widget is None:
-            return False
-        path = self._widget_path(widget)
-        canvas = getattr(self, "canvas", None)
-        vbar = getattr(self, "vbar", None)
-        return bool(path) and path in (self._widget_path(canvas), self._widget_path(vbar))
-
-    def _pointer_over_inspector(self, event):
-        if self._widget_in_inspector(getattr(event, "widget", None)):
-            return True
-        try:
-            under = self.winfo_containing(
-                getattr(event, "x_root", -1), getattr(event, "y_root", -1)
-            )
-        except Exception:
-            under = None
-        return self._widget_in_inspector(under)
-
-    def _inspector_limits(self):
-        try:
-            viewer_w = int(self.viewer.winfo_width())
-        except (tk.TclError, ValueError):
-            viewer_w = 0
-        min_w = 220
-        max_w = 560 if viewer_w <= 1 else max(min_w, min(560, viewer_w - 360))
-        return min_w, max_w
-
-    def _set_inspector_width(self, width):
-        if not getattr(self, "inspector_frame", None):
-            return
-        try:
-            new_w = int(width)
-        except (TypeError, ValueError):
-            return
-        min_w, max_w = self._inspector_limits()
-        new_w = max(min_w, min(max_w, new_w))
-        if new_w == getattr(self, "inspector_width", None):
-            return
-        self.inspector_width = new_w
-        try:
-            self.inspector_frame.configure(width=new_w)
-            self.inspector_frame.update_idletasks()
-        except tk.TclError:
-            pass
-
-    def _split_event_x(self, event):
-        x = getattr(event, "x_root", None)
-        if x is None:
-            x = getattr(event, "x", 0)
-        try:
-            return int(x or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    def _clear_inspector_drag_blanks(self):
-        for blank in getattr(self, "_inspector_drag_blanks", []):
-            try:
-                blank.destroy()
-            except Exception:
-                pass
-        self._inspector_drag_blanks = []
-
-    def _show_inspector_drag_blanks(self):
-        self._clear_inspector_drag_blanks()
-        c = DARK if self.dark else LIGHT
-        targets = []
-        if getattr(self, "canvas", None) is not None:
-            targets.append((self.canvas, c["bg"]))
-        if getattr(self, "vbar", None) is not None:
-            targets.append((self.vbar, c["bg"]))
-        if getattr(self, "inspector_frame", None) is not None:
-            targets.append((self.inspector_frame, c["entry_bg"]))
-        for parent, bg in targets:
-            try:
-                blank = tk.Frame(parent, bg=bg, bd=0, highlightthickness=0)
-                blank.place(x=0, y=0, relwidth=1, relheight=1)
-                blank.lift()
-                self._inspector_drag_blanks.append(blank)
-            except tk.TclError:
-                pass
-
-    def _on_inspector_split_start(self, event):
-        self._inspector_drag = (self._split_event_x(event), int(self.inspector_width))
-        self._show_inspector_drag_blanks()
-
-    def _on_inspector_split_drag(self, event):
-        if self._inspector_drag is None:
-            return
-        start_x, start_width = self._inspector_drag
-        delta = start_x - self._split_event_x(event)
-        self._set_inspector_width(start_width + delta)
-
-    def _on_inspector_split_end(self, event=None):
-        self._clear_inspector_drag_blanks()
-        self._inspector_drag = None
-        try:
-            self.update_idletasks()
-            self._redraw()
-            self._on_inspector_canvas_configure()
-            self._on_inspector_inner_configure()
-        except tk.TclError:
-            pass
-
-    def _reset_inspector_width(self, event=None):
-        self._inspector_drag = None
-        self._clear_inspector_drag_blanks()
-        self._set_inspector_width(328)
-        try:
-            self.update_idletasks()
-            self._redraw()
-            self._on_inspector_canvas_configure()
-            self._on_inspector_inner_configure()
-        except tk.TclError:
-            pass
-        return "break"
-
-    def _on_viewer_configure(self, event=None):
-        if getattr(self, "inspector_frame", None):
-            self._set_inspector_width(self.inspector_width)
-
-    def _on_inspector_canvas_configure(self, event=None):
-        if not getattr(self, "inspector_canvas", None):
-            return
-        width = max(120, event.width if event is not None else self.inspector_canvas.winfo_width())
-        self.inspector_canvas.itemconfigure(self._inspector_window, width=width)
-        wrap = max(80, width - 122)
-        for kind, _label, _lbl, val_lbl in getattr(self, "_inspector_rows", []):
-            if kind == "row" and val_lbl is not None:
-                val_lbl.configure(wraplength=wrap)
-
-    def _on_inspector_inner_configure(self, event=None):
-        if not getattr(self, "inspector_canvas", None):
-            return
-        try:
-            self.inspector_canvas.configure(scrollregion=self.inspector_canvas.bbox("all"))
-        except tk.TclError:
-            pass
-
-    def _on_inspector_mousewheel(self, event):
-        if not getattr(self, "inspector_canvas", None):
-            return "break"
-        delta = getattr(event, "delta", 0)
-        if not delta:
-            return "break"
-        try:
-            steps = -3 if delta > 0 else 3
-            self.inspector_canvas.yview_scroll(steps, "units")
-        except tk.TclError:
-            pass
-        return "break"
-
-    def _read_bytes(self, start, count):
-        if not getattr(self, "_handle", None) or start < 0 or count <= 0:
-            return b""
-        out = bytearray()
-        for index in range(int(count)):
-            value = self._core.binary_get_byte(self._handle, int(start) + index)
-            if value < 0:
-                break
-            out.append(value & 0xFF)
-        return bytes(out)
-
-    def _refresh_file_profile_light(self):
-        size = self._size()
-        header = self._read_bytes(0, 64)
-        self._file_type = detect_binary_format(header) if size > 0 else "Empty file"
-        self._file_header_hex = " ".join(f"{b:02X}" for b in header[:8]) if header else "--"
-        self._file_modified_text = "--"
-        if self.path and os.path.isfile(self.path):
-            try:
-                self._file_modified_text = datetime.fromtimestamp(
-                    os.path.getmtime(self.path)
-                ).strftime("%Y-%m-%d %H:%M:%S")
-            except OSError:
-                pass
-        self._profile_dirty = False
-
-    def _update_inspector(self):
-        if not getattr(self, "inspector_canvas", None) or not getattr(self, "_inspector_rows", None):
-            return
-        try:
-            st = self._sync_state()
-            size = int(st["size"])
-            off = int(st["offset"])
-            buf = self._read_bytes(off, BINARY_INSPECT_SPAN) if off < size else b""
-            sections = build_binary_inspector_sections(
-                buf, off, size, self._file_type, self._file_modified_text,
-                self._file_header_hex
-            )
-            for item, widget_row in zip(sections, self._inspector_rows):
-                kind, label, value = item
-                w_kind, w_label, _name_widget, val_widget = widget_row
-                if kind != w_kind or label != w_label:
-                    continue
-                if kind == "row" and val_widget is not None:
-                    if val_widget.cget("text") != value:
-                        val_widget.configure(text=value)
-        except (tk.TclError, KeyError, ValueError, TypeError):
-            pass
-
-    def _style_inspector(self, c):
-        if not getattr(self, "inspector_frame", None):
-            return
-        try:
-            self.inspector_frame.configure(
-                bg=c["entry_bg"], highlightbackground=c["border"],
-                highlightcolor=c["border"]
-            )
-            self.inspector_header.configure(bg=c["entry_bg"])
-            self.inspector_title.configure(bg=c["entry_bg"], fg=c["fg"])
-            for w in (self.inspector_body, self.inspector_canvas, self.inspector_inner):
-                w.configure(bg=c["entry_bg"])
-            for kind, _label, name_widget, val_widget in self._inspector_rows:
-                if kind == "section":
-                    name_widget.configure(bg=c["entry_bg"], fg=c["line_num_fg"])
-                else:
-                    name_widget.configure(bg=c["entry_bg"], fg=c["line_num_fg"])
-                    val_widget.configure(bg=c["entry_bg"], fg=c["fg"])
-            self.inspector_vbar.update_theme(c["entry_bg"], c["border"], c["active_bg"])
-        except tk.TclError:
-            pass
-
-    def apply_theme(self, dark):
-        self.dark = bool(dark)
-        c = DARK if self.dark else LIGHT
-        self.configure(bg=c["bg"])
-        for w in (self.toolbar, self.navbar, self.findbar, self.viewer):
-            try:
-                w.configure(bg=c["bg"])
-            except tk.TclError:
-                pass
-        try:
-            self.status_frame.configure(bg=c["status_bg"])
-            self.status_label.configure(bg=c["status_bg"], fg=c["status_fg"])
-            self.match_label.configure(bg=c["status_bg"], fg=c["status_fg"])
-            for lbl in (self.offset_label, self.find_label, self.replace_label):
-                lbl.configure(bg=c["bg"], fg=c["fg"])
-            for ent in (self.offset_entry, self.find_entry, self.replace_entry):
-                ent.configure(
-                    bg=c["entry_bg"], fg=c["fg"], insertbackground=c["insert"],
-                    highlightbackground=c["entry_border"], highlightcolor=c["active_bg"]
-                )
-            self.canvas.configure(bg=c["bg"])
-            self.vbar.update_theme(c["bg"], c["border"], c["active_bg"])
-            self.inspector_splitter.update_theme(self.dark, c["bg"])
-            self._style_inspector(c)
-            for style_fn in self._flat_buttons:
-                try:
-                    style_fn()
-                except Exception:
-                    pass
-            set_win_title_theme(self, self.dark)
-            self._redraw()
-        except tk.TclError:
-            pass
-
-    def _sync_state(self):
-        if not getattr(self, "_handle", None):
-            st = {"size": 0, "offset": 0, "nibble": 0, "col": "hex",
-                  "modified": False, "undo": 0, "redo": 0}
-        else:
-            st = self._core.binary_get_state(self._handle)
-        self.size = int(st["size"])
-        self.sel_offset = int(st["offset"])
-        self.sel_nibble = int(st["nibble"])
-        self.active_col = "ascii" if st.get("col") == "ascii" else "hex"
-        self.modified = bool(st["modified"])
-        return st
-
-    def _update_title(self):
-        name = os.path.basename(self.path) if self.path else "Untitled.bin"
-        mark = " *" if self.modified else ""
-        self.title(f"{name}{mark} - Binary Editor")
-
-    def _offset_width(self, size=None):
-        if size is None:
-            size = self._sync_state()["size"]
-        return max(8, len(f"{max(0, int(size)):X}"))
-
-    def _update_status(self):
-        if getattr(self, "_profile_dirty", False):
-            try:
-                self._refresh_file_profile_light()
-            except Exception:
-                self._profile_dirty = False
-        st = self._sync_state()
-        size = st["size"]
-        off = st["offset"]
-        byte_text = "--"
-        if 0 <= off < size:
-            b = self._core.binary_get_byte(self._handle, off)
-            if b >= 0:
-                byte_text = f"0x{b:02X}"
-        width = self._offset_width(size)
-        self.status_label.config(
-            text=f"Offset: 0x{off:0{width}X}   Byte: {byte_text}   Size: {size} bytes"
-        )
-        self._update_inspector()
-
-    def _total_rows(self, size=None):
-        if size is None:
-            size = self.size
-        return max(1, (int(size) + self.BPR - 1) // self.BPR)
-
-    def _update_scrollbar(self, total_rows=None, vis=None):
-        total_rows = total_rows or self._total_rows()
-        vis = vis or max(1, self._visible_rows)
-        if total_rows <= vis:
-            self.vbar.set(0.0, 1.0)
-        else:
-            first = self.top_row / total_rows
-            last = min(1.0, (self.top_row + vis) / total_rows)
-            self.vbar.set(first, last)
-
-    def _redraw(self):
-        try:
-            if not self.winfo_exists() or not getattr(self, "_handle", None):
-                return
-            cw = self.canvas.winfo_width()
-            ch = self.canvas.winfo_height()
-            if cw <= 1 or ch <= 1:
-                return
-            c = DARK if self.dark else LIGHT
-            f = self._font
-            char_w = max(6, f.measure("0"))
-            line_h = max(16, f.metrics("linespace") + 6)
-            self._char_w = char_w
-            self._line_h = line_h
-            st = self._sync_state()
-            size = st["size"]
-            self._offset_chars = self._offset_width(size)
-            total_rows = self._total_rows(size)
-            pad_x = 12
-            pad_y = 8
-            vis = max(1, (ch - 2 * pad_y) // line_h)
-            self._visible_rows = vis
-            max_top = max(0, total_rows - vis)
-            self.top_row = max(0, min(self.top_row, max_top))
-            self.canvas.delete("all")
-            off_x = pad_x
-            hex_start = off_x + self._offset_chars * char_w + 2 * char_w
-            hex_chars = self.BPR * 3
-            ascii_start = hex_start + hex_chars * char_w + 2 * char_w
-            rows = self._core.binary_render_rows(self._handle, self.top_row, vis, self.BPR)
-            if not rows and size == 0 and self.top_row == 0:
-                rows = [(0, "", "")]
-            visible_matches = []
-            if self.matches and self.match_len > 0 and size > 0:
-                first_off = self.top_row * self.BPR
-                last_off = min(size, (self.top_row + vis) * self.BPR)
-                i0 = bisect.bisect_left(self.matches, first_off - self.match_len + 1)
-                for idx in range(i0, len(self.matches)):
-                    m = self.matches[idx]
-                    if m >= last_off:
-                        break
-                    if m + self.match_len > first_off:
-                        visible_matches.append((idx, m))
-            for row_idx, row_info in enumerate(rows):
-                base_off, hex_text, ascii_text = row_info
-                y = pad_y + row_idx * line_h
-                self.canvas.create_text(
-                    off_x, y + line_h // 2, anchor="w",
-                    text=f"{base_off:0{self._offset_chars}X}",
-                    fill=c["line_num_fg"], font=f
-                )
-                for idx, m in visible_matches:
-                    seg_s = max(m, base_off)
-                    seg_e = min(m + self.match_len, base_off + self.BPR, size)
-                    if seg_e <= seg_s:
-                        continue
-                    cur = (idx == self.match_index)
-                    if self.dark:
-                        bg = "#7a6520" if cur else "#4b4217"
-                    else:
-                        bg = "#ffd54f" if cur else "#fff2a8"
-                    for off in range(seg_s, seg_e):
-                        bi = off - base_off
-                        if bi < 0 or bi >= self.BPR:
-                            continue
-                        bx = hex_start + bi * 3 * char_w + (char_w if bi >= 8 else 0)
-                        self.canvas.create_rectangle(
-                            bx - 1, y + 1, bx + 2 * char_w + 1, y + line_h,
-                            fill=bg, outline=""
-                        )
-                        ax = ascii_start + bi * char_w
-                        self.canvas.create_rectangle(
-                            ax, y + 1, ax + char_w, y + line_h,
-                            fill=bg, outline=""
-                        )
-                if self.sel_offset < size and base_off <= self.sel_offset < base_off + self.BPR:
-                    bi = self.sel_offset - base_off
-                    if self.active_col == "hex":
-                        bx = hex_start + bi * 3 * char_w + (char_w if bi >= 8 else 0)
-                        self.canvas.create_rectangle(
-                            bx - 1, y + 1, bx + 2 * char_w + 1, y + line_h,
-                            fill=c["select_bg"], outline=""
-                        )
-                    else:
-                        ax = ascii_start + bi * char_w
-                        self.canvas.create_rectangle(
-                            ax, y + 1, ax + char_w, y + line_h,
-                            fill=c["select_bg"], outline=""
-                        )
-                if hex_text:
-                    self.canvas.create_text(
-                        hex_start, y + line_h // 2, anchor="w",
-                        text=hex_text, fill=c["fg"], font=f
-                    )
-                if ascii_text:
-                    self.canvas.create_text(
-                        ascii_start, y + line_h // 2, anchor="w",
-                        text=ascii_text, fill=c["fg"], font=f
-                    )
-                if (self.sel_offset < size and base_off <= self.sel_offset < base_off + self.BPR
-                        and self.active_col == "hex"):
-                    bi = self.sel_offset - base_off
-                    bx = hex_start + bi * 3 * char_w + (char_w if bi >= 8 else 0)
-                    nx = bx + self.sel_nibble * char_w
-                    self.canvas.create_line(
-                        nx, y + line_h - 2, nx + char_w, y + line_h - 2,
-                        fill=c["modified_bar"], width=2
-                    )
-            if self.sel_offset >= size:
-                if size == 0 and self.top_row == 0:
-                    self.canvas.create_line(
-                        hex_start, pad_y + line_h - 2,
-                        hex_start + char_w, pad_y + line_h - 2,
-                        fill=c["modified_bar"], width=2
-                    )
-                elif size > 0:
-                    last_row = (size - 1) // self.BPR
-                    if self.top_row <= last_row < self.top_row + vis:
-                        y = pad_y + (last_row - self.top_row) * line_h
-                        idx = size % self.BPR
-                        if idx == 0:
-                            idx = self.BPR
-                        if self.active_col == "hex":
-                            bx = hex_start + idx * 3 * char_w + (char_w if idx >= 8 else 0)
-                            self.canvas.create_line(
-                                bx, y + line_h - 2, bx + char_w, y + line_h - 2,
-                                fill=c["modified_bar"], width=2
-                            )
-                        else:
-                            ax = ascii_start + idx * char_w
-                            self.canvas.create_line(
-                                ax, y + line_h - 2, ax + char_w, y + line_h - 2,
-                                fill=c["modified_bar"], width=2
-                            )
-            self._update_scrollbar(total_rows, vis)
-        except tk.TclError:
-            pass
-
-    def _hex_yview(self, *args):
-        if not args:
-            return
-        total_rows = self._total_rows()
-        vis = max(1, self._visible_rows)
-        max_top = max(0, total_rows - vis)
-        if args[0] == "moveto" and len(args) > 1:
-            try:
-                frac = float(args[1])
-            except ValueError:
-                return
-            self.top_row = int(round(frac * total_rows))
-        elif args[0] == "scroll" and len(args) > 2:
-            try:
-                amount = int(args[1])
-            except ValueError:
-                return
-            step = max(1, vis - 1) if args[2] == "pages" else 3
-            self.top_row += amount * step
-        self.top_row = max(0, min(self.top_row, max_top))
-        self._redraw()
-
-    def _on_mousewheel(self, event):
-        if self._pointer_over_inspector(event):
-            return self._on_inspector_mousewheel(event)
-        delta = getattr(event, "delta", 0)
-        if not delta:
-            return "break"
-        direction = -1 if delta > 0 else 1
-        self._hex_yview("scroll", direction, "units")
-        return "break"
-
-    def _on_window_mousewheel(self, event):
-        if self._pointer_over_inspector(event):
-            return self._on_inspector_mousewheel(event)
-        widget = getattr(event, "widget", None)
-        if self._widget_in_hex_area(widget):
-            return self._on_mousewheel(event)
-        try:
-            under = self.winfo_containing(
-                getattr(event, "x_root", -1), getattr(event, "y_root", -1)
-            )
-        except Exception:
-            under = None
-        if self._widget_in_hex_area(under):
-            return self._on_mousewheel(event)
-        return None
-
-    def _ensure_visible(self, off):
-        row = int(off) // self.BPR
-        vis = max(1, self._visible_rows)
-        max_top = max(0, self._total_rows() - vis)
-        if row < self.top_row:
-            self.top_row = row
-        elif row >= self.top_row + vis:
-            self.top_row = row - vis + 1
-        self.top_row = max(0, min(self.top_row, max_top))
-
-    def _set_cursor(self, off, nibble=0, col=None, ensure=True):
-        if col is None:
-            col_id = 1 if self.active_col == "ascii" else 0
-        else:
-            col_id = 1 if col == "ascii" else 0
-        self._core.binary_set_cursor(self._handle, int(off), int(nibble), col_id)
-        self._sync_state()
-        if ensure:
-            self._ensure_visible(self.sel_offset)
-        self._redraw()
-        self._update_status()
-
-    def _move_cursor(self, delta):
-        st = self._sync_state()
-        self._set_cursor(st["offset"] + delta, 0, None)
-
-    def _after_native_edit(self):
-        self._clear_matches()
-        self._profile_dirty = True
-        self._sync_state()
-        self._ensure_visible(self.sel_offset)
-        self._redraw()
-        self._update_title()
-        self._update_status()
-
-    def _on_canvas_click(self, event):
-        self.canvas.focus_set()
-        st = self._sync_state()
-        size = st["size"]
-        char_w = max(6, self._char_w)
-        line_h = max(16, self._line_h)
-        pad_x = 12
-        pad_y = 8
-        vis = max(1, self._visible_rows)
-        rel_y = event.y - pad_y
-        row_in_view = 0 if rel_y < 0 else int(rel_y // line_h)
-        row_in_view = max(0, min(vis - 1, row_in_view))
-        row = self.top_row + row_in_view
-        total_rows = self._total_rows(size)
-        row = max(0, min(total_rows - 1, row))
-        off_chars = self._offset_width(size)
-        hex_start = pad_x + off_chars * char_w + 2 * char_w
-        hex_chars = self.BPR * 3
-        ascii_start = hex_start + hex_chars * char_w + 2 * char_w
-        if size == 0:
-            self._core.binary_set_cursor(self._handle, 0, 0, 0)
-            self._sync_state()
-            self._redraw()
-            self._update_status()
-            return "break"
-        if event.x >= ascii_start - char_w // 2:
-            col = "ascii"
-            bi = int((event.x - ascii_start) / char_w) if event.x >= ascii_start else 0
-            bi = max(0, min(self.BPR - 1, bi))
-            nibble = 0
-        else:
-            col = "hex"
-            best_i = 0
-            nibble = 0
-            best_dist = 1e18
-            for i in range(self.BPR):
-                bx = hex_start + i * 3 * char_w + (char_w if i >= 8 else 0)
-                if bx - char_w * 0.5 <= event.x <= bx + 2 * char_w + char_w * 0.5:
-                    best_i = i
-                    nibble = 0 if event.x < bx + char_w else 1
-                    best_dist = 0
-                    break
-                center = bx + char_w
-                d = abs(event.x - center)
-                if d < best_dist:
-                    best_dist = d
-                    best_i = i
-                    nibble = 0 if event.x < bx + char_w else 1
-            bi = best_i
-        off = row * self.BPR + bi
-        if off >= size:
-            off = size
-        self._core.binary_set_cursor(self._handle, off, nibble, 1 if col == "ascii" else 0)
-        self._sync_state()
-        self._redraw()
-        self._update_status()
-        return "break"
-
-    def _on_key(self, event):
-        ks = event.keysym
-        state = int(getattr(event, "state", 0) or 0)
-        ctrl = bool(state & 0x4)
-        st = self._sync_state()
-        size = st["size"]
-        off = st["offset"]
-        if ks in ("Left", "Right", "Up", "Down", "Prior", "Next", "Home", "End"):
-            if size == 0 and ks not in ("Home", "End"):
-                return "break"
-            if ks == "Left":
-                self._move_cursor(-1)
-            elif ks == "Right":
-                self._move_cursor(1)
-            elif ks == "Up":
-                self._move_cursor(-self.BPR)
-            elif ks == "Down":
-                self._move_cursor(self.BPR)
-            elif ks == "Prior":
-                self._move_cursor(-self.BPR * max(1, self._visible_rows - 1))
-            elif ks == "Next":
-                self._move_cursor(self.BPR * max(1, self._visible_rows - 1))
-            elif ks == "Home":
-                self._set_cursor(0 if ctrl else (off // self.BPR) * self.BPR)
-            elif ks == "End":
-                if ctrl:
-                    self._set_cursor(size)
-                else:
-                    row_end = (off // self.BPR) * self.BPR + self.BPR - 1
-                    self._set_cursor(min(row_end, size))
-            return "break"
-        if ks == "BackSpace":
-            if st["col"] == "hex" and st["nibble"] == 1:
-                self._set_cursor(off, 0, "hex")
-            else:
-                self._move_cursor(-1)
-            return "break"
-        if ks == "Delete":
-            self._delete_byte()
-            return "break"
-        if ks == "Insert":
-            self._insert_byte()
-            return "break"
-        if ks == "Tab":
-            new_col = "ascii" if st["col"] == "hex" else "hex"
-            self._set_cursor(off, 0, new_col)
-            return "break"
-        if ctrl:
-            key = str(ks).lower()
-            if key == "z":
-                if state & 0x1:
-                    self.redo()
-                else:
-                    self.undo()
-                return "break"
-            if key == "y":
-                self.redo()
-                return "break"
-            if key == "s":
-                self._event_ctrl_s(event)
-                return "break"
-            return "break"
-        ch = event.char
-        if not ch:
-            return "break"
-        if st["col"] == "hex":
-            low = ch.lower()
-            if low in "0123456789abcdef":
-                self._core.binary_input_hex(self._handle, int(low, 16))
-                self._after_native_edit()
-            elif ch == " ":
-                self._move_cursor(1)
-        elif 32 <= ord(ch) <= 126:
-            self._core.binary_input_ascii(self._handle, ord(ch))
-            self._after_native_edit()
-        return "break"
-
-    def _insert_byte(self):
-        self._core.binary_insert_byte(self._handle)
-        self._after_native_edit()
-
-    def _delete_byte(self):
-        self._core.binary_delete_byte(self._handle)
-        self._after_native_edit()
-
-    def undo(self):
-        if self._core.binary_undo(self._handle):
-            self._after_native_edit()
-
-    def redo(self):
-        if self._core.binary_redo(self._handle):
-            self._after_native_edit()
-
-    def _event_undo(self, event=None):
-        self.undo()
-        return "break"
-
-    def _event_redo(self, event=None):
-        self.redo()
-        return "break"
-
-    def _event_ctrl_s(self, event=None):
-        state = int(getattr(event, "state", 0) or 0) if event is not None else 0
-        if state & 0x1:
-            self.save_as()
-        else:
-            self.save()
-        return "break"
-
-    def _event_save(self, event=None):
-        self.save()
-        return "break"
-
-    def _event_save_as(self, event=None):
-        self.save_as()
-        return "break"
-
-    def _event_goto_offset(self, event=None):
-        self._goto_offset_entry()
-        return "break"
-
-    def _event_find_next(self, event=None):
-        self._find_next()
-        return "break"
-
-    def _event_find_prev(self, event=None):
-        self._find_prev()
-        return "break"
-
-    def _event_replace_all(self, event=None):
-        self._replace_all()
-        return "break"
-
-    def _goto_offset_entry(self):
-        text = self.offset_var.get().strip()
-        if not text:
-            return
-        try:
-            val = int(text, 16)
-        except ValueError:
-            self.offset_entry.selection_range(0, tk.END)
-            self.offset_entry.focus_set()
-            return
-        size = self._size()
-        val = max(0, min(val, size))
-        self._set_cursor(val, 0)
-        width = self._offset_width(size)
-        self.offset_var.set(f"{val:0{width}X}")
-        self.offset_entry.selection_range(0, tk.END)
-        self.canvas.focus_set()
-
-    def _size(self):
-        return int(self._core.binary_size(self._handle))
-
-    def _clear_matches(self):
-        self.matches = []
-        self.match_len = 0
-        self.match_index = -1
-        self._match_key = None
-        try:
-            self.match_label.configure(text="")
-        except tk.TclError:
-            pass
-
-    def _toggle_find_mode(self):
-        self.find_mode = "text" if self.find_mode == "hex" else "hex"
-        try:
-            self.find_mode_btn.configure(text="Hex" if self.find_mode == "hex" else "Text")
-        except tk.TclError:
-            pass
-        self._clear_matches()
-        self._redraw()
-        self._update_status()
-        try:
-            self.find_entry.focus_set()
-        except tk.TclError:
-            pass
-
-    def _find_next(self):
-        self._run_find(backward=False)
-
-    def _find_prev(self):
-        self._run_find(backward=True)
-
-    def _run_find(self, backward=False):
-        query = self.find_var.get()
-        mode = 0 if self.find_mode == "hex" else 1
-        if not query:
-            self._clear_matches()
-            self._redraw()
-            return
-        key = (query, mode)
-        if key != self._match_key:
-            res = self._core.binary_find_all(self._handle, query, mode, False)
-            if not res.get("ok"):
-                self._clear_matches()
-                ModernMessageBox(
-                    self, "Binary Editor",
-                    "Invalid hex pattern." if mode == 0 else "Invalid pattern.",
-                    dark=self.dark
-                )
-                self.find_entry.focus_set()
-                self.find_entry.selection_range(0, tk.END)
-                return
-            self.matches = [int(x) for x in res.get("matches", [])]
-            self.match_len = int(res.get("length", 0))
-            self._match_key = key
-            self.match_index = -1
-        if not self.matches:
-            self.match_index = -1
-            self.match_label.configure(text="No matches")
-            self._redraw()
-            return
-        st = self._sync_state()
-        off = st["offset"]
-        if backward:
-            idx = -1
-            for i, m in enumerate(self.matches):
-                if m < off:
-                    idx = i
-                else:
-                    break
-            if idx < 0:
-                idx = len(self.matches) - 1
-        else:
-            idx = None
-            if 0 <= self.match_index < len(self.matches) and self.matches[self.match_index] == off:
-                idx = (self.match_index + 1) % len(self.matches)
-            else:
-                for i, m in enumerate(self.matches):
-                    if m >= off:
-                        idx = i
-                        break
-                if idx is None:
-                    idx = 0
-        self.match_index = idx
-        target = self.matches[idx]
-        self._core.binary_set_cursor(self._handle, target, 0, 0)
-        self._sync_state()
-        self._ensure_visible(target)
-        self._redraw()
-        self._update_status()
-        self.match_label.configure(text=f"{idx + 1} / {len(self.matches)}")
-
-    def _replace_all(self):
-        query = self.find_var.get()
-        if not query:
-            return
-        repl = self.replace_var.get()
-        mode = 0 if self.find_mode == "hex" else 1
-        ok, cnt = self._core.binary_replace_all(self._handle, query, repl, mode, False)
-        if not ok:
-            ModernMessageBox(
-                self, "Binary Editor",
-                "Invalid hex pattern or replacement." if mode == 0 else "Invalid pattern or replacement.",
-                dark=self.dark
-            )
-            self.find_entry.focus_set()
-            self.find_entry.selection_range(0, tk.END)
-            return
-        self._clear_matches()
-        self._profile_dirty = True
-        self._sync_state()
-        if cnt > 0:
-            self._ensure_visible(self.sel_offset)
-        self._redraw()
-        self._update_title()
-        self._update_status()
-        try:
-            self.match_label.configure(text=f"Replaced {cnt}" if cnt > 0 else "No matches")
-        except tk.TclError:
-            pass
-
-    def _collect_file_info(self):
-        data = bytes(self.data)
-        size = len(data)
-        file_type = detect_binary_format(data[:64])
-        entropy = binary_entropy(data)
-        printable = sum(1 for b in data if 32 <= b < 127 or b in (9, 10, 13))
-        printable_pct = (printable * 100.0 / size) if size else 0.0
-        nulls = data.count(0)
-        header = " ".join(f"{b:02X}" for b in data[:16]) if data else "--"
-        crc = zlib.crc32(data) & 0xFFFFFFFF
-        md5 = hashlib.md5(data).hexdigest()
-        sha1 = hashlib.sha1(data).hexdigest()
-        sha256 = hashlib.sha256(data).hexdigest()
-        name = os.path.basename(self.path) if self.path else "Untitled.bin"
-        path_text = self.path or "(not saved)"
-        modified_text = "--"
-        created_text = "--"
-        if self.path and os.path.isfile(self.path):
-            try:
-                st = os.stat(self.path)
-                modified_text = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                created_text = datetime.fromtimestamp(st.st_ctime).strftime("%Y-%m-%d %H:%M:%S")
-            except OSError:
-                pass
-        return [
-            ("File", name),
-            ("Path", path_text),
-            ("File type", file_type),
-            ("Size", format_byte_size(size)),
-            ("Modified", modified_text),
-            ("Created", created_text),
-            ("Entropy", f"{entropy:.4f} bits/byte (max 8.0)"),
-            ("Printable", f"{printable_pct:.1f}%"),
-            ("Null bytes", f"{nulls:,}"),
-            ("Header", header),
-            ("CRC32", f"{crc:08X}"),
-            ("MD5", md5),
-            ("SHA-1", sha1),
-            ("SHA-256", sha256),
-            ("Status", "Modified (unsaved)" if self.modified else ("Unsaved" if not self.path else "Saved")),
-        ]
-
-    def show_file_info(self):
-        c = DARK if self.dark else LIGHT
-        rows = self._collect_file_info()
-        name = os.path.basename(self.path) if self.path else "Untitled.bin"
-        dlg = tk.Toplevel(self)
-        dlg.title(f"File Info - {name}")
-        dlg.transient(self)
-        dlg.configure(bg=c["bg"])
-        dlg.resizable(True, True)
-        dlg.minsize(540, 420)
-        try:
-            set_win_title_theme(dlg, self.dark)
-        except Exception:
-            pass
-        w, h = 680, 580
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
-        y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2)
-        x = max(0, min(x, sw - w - 20))
-        y = max(0, min(y, sh - h - 60))
-        dlg.geometry(f"{w}x{h}+{x}+{y}")
-        header = tk.Label(
-            dlg, text="File Information", bg=c["bg"], fg=c["fg"],
-            font=("Segoe UI", 11, "bold"), anchor="w"
-        )
-        header.pack(fill="x", padx=16, pady=(14, 6))
-        text_wrap = tk.Frame(dlg, bg=c["border"], highlightthickness=0)
-        text_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 10))
-        txt = tk.Text(
-            text_wrap, bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"],
-            relief="flat", bd=0, font=("Consolas", 10), wrap="word",
-            padx=12, pady=10, highlightthickness=0, selectbackground=c["select_bg"],
-            selectforeground=c["select_fg"]
-        )
-        txt.pack(fill="both", expand=True, padx=1, pady=1)
-        lines = []
-        for label, value in rows:
-            if label in ("MD5", "SHA-1", "SHA-256"):
-                lines.append(f"{label}:")
-                lines.append(f"  {value}")
-            else:
-                lines.append(f"{label:<10} {value}")
-        content = "\n".join(lines) + "\n"
-        txt.insert("1.0", content)
-        txt.configure(state="disabled")
-        buttons = tk.Frame(dlg, bg=c["bg"])
-        buttons.pack(fill="x", padx=16, pady=(0, 12))
-        flat_buttons = []
-        def make_btn(parent, text, command):
-            btn, apply_style = create_flat_button(
-                parent, text, command, lambda: DARK if self.dark else LIGHT
-            )
-            flat_buttons.append(apply_style)
-            return btn
-        def copy_info():
-            try:
-                dlg.clipboard_clear()
-                dlg.clipboard_append(content)
-            except tk.TclError:
-                pass
-        copy_btn = make_btn(buttons, "Copy Info", copy_info)
-        copy_btn.pack(side="left")
-        close_btn = make_btn(buttons, "Close", dlg.destroy)
-        close_btn.pack(side="right")
-        dlg.bind("<Escape>", lambda e: dlg.destroy())
-        return dlg
-
-    def load_path(self, path):
-        if not self._core.binary_load(self._handle, path):
-            ModernMessageBox(self, "Binary Editor", f"Open failed:\n{path}", dark=self.dark)
-            return False
-        self.path = os.path.abspath(path)
-        self.top_row = 0
-        self._profile_dirty = True
-        self._clear_matches()
-        self._sync_state()
-        width = self._offset_width(self.size)
-        self.offset_var.set("0" * width)
-        self._update_title()
-        self._redraw()
-        self._update_status()
-        try:
-            self.canvas.focus_set()
-        except tk.TclError:
-            pass
-        return True
-
-    def open_dialog(self):
-        if not self.maybe_close():
-            return
-        path = filedialog.askopenfilename(
-            parent=self, title="Open Binary File", filetypes=BINARY_FILE_TYPES
-        )
-        if path:
-            self.load_path(path)
-
-    def save(self):
-        if not self.path:
-            return self.save_as()
-        return self._write_to(self.path)
-
-    def _write_to(self, path):
-        if not self._core.binary_save(self._handle, path):
-            ModernMessageBox(self, "Binary Editor", f"Save failed:\n{path}", dark=self.dark)
-            return False
-        self.path = os.path.abspath(path)
-        self._profile_dirty = True
-        self._sync_state()
-        self._update_title()
-        self._update_status()
-        if self.on_saved:
-            try:
-                self.on_saved(self, self.path)
-            except Exception:
-                pass
-        return True
-
-    def save_as(self):
-        initial = os.path.basename(self.path) if self.path else "Untitled.bin"
-        ext = os.path.splitext(initial)[1] or ".bin"
-        path = filedialog.asksaveasfilename(
-            parent=self, title="Save Binary File", defaultextension=ext,
-            initialfile=initial, filetypes=BINARY_FILE_TYPES
-        )
-        if not path:
-            return False
-        return self._write_to(path)
-
-    def maybe_close(self):
-        self._sync_state()
-        if not self.modified:
-            return True
-        name = os.path.basename(self.path) if self.path else "Untitled.bin"
-        dlg = ModernMessageBox(
-            self, "Binary Editor", f"Save changes to {name}?",
-            buttons=("Yes", "No", "Cancel"), dark=self.dark
-        )
-        if dlg.result == "Cancel" or dlg.result is None:
-            return False
-        if dlg.result == "Yes":
-            return bool(self.save())
-        return True
-
-    def _on_window_close(self):
-        if not self.maybe_close():
-            return
-        self.destroy()
-
-    def _notify_closed(self):
-        if self._closed_notified:
-            return
-        self._closed_notified = True
-        if self.on_close:
-            try:
-                self.on_close(self)
-            except Exception:
-                pass
-
-    def destroy(self):
-        self._notify_closed()
-        handle = getattr(self, "_handle", None)
-        if handle:
-            self._handle = None
-            try:
-                self._core.binary_destroy(handle)
-            except Exception:
-                pass
-        try:
-            super().destroy()
-        except tk.TclError:
-            pass
 class FolderContextMenu(tk.Toplevel):
     def __init__(self, master, items, colors, dark=False):
         super().__init__(master)
@@ -7840,7 +6024,8 @@ class FolderPanel(tk.Frame):
         self.header.pack(fill="x", side="top")
 
         self.title_label = tk.Label(
-            self.header, text="Folder", anchor="w", font=("Segoe UI", 9, "bold")
+            self.header, text="Folder", anchor="w", font=("Segoe UI", 9, "bold"),
+            bd=0, padx=0, highlightthickness=0
         )
         self.title_label.pack(side="left", fill="x", expand=True, padx=(8, 2), pady=4)
 
@@ -7863,7 +6048,7 @@ class FolderPanel(tk.Frame):
         self.search_entry.bind("<Escape>", lambda e: self._clear_filter())
 
         self.list_frame = tk.Frame(self)
-        self.list_frame.pack(fill="both", expand=True)
+        self.list_frame.pack(fill="both", expand=True, padx=(8, 0))
         self.list_frame.rowconfigure(0, weight=1)
         self.list_frame.columnconfigure(0, weight=1)
 
@@ -8861,6 +7046,8 @@ class Notepad:
         self._app_running = True
         self._file_sigs = {}
         self._file_watch_id = None
+        self._autosave_id = None
+        self._autosave_hashes = {}
         self._file_check_busy = False
         self.file_encoding = "utf-8"
         self.file_encoding_display = "UTF-8"
@@ -8929,8 +7116,6 @@ class Notepad:
         self._fn_scan_token = 0
         self._fn_scan_job = None
         self._ac_job = None
-        self._md_preview_layer_token = 0
-        self._md_preview_job = None
         self._ac_job_token = 0
         self._highlight_progress_text = ""
         self.core = get_core()
@@ -9072,6 +7257,10 @@ class Notepad:
         if restore_session:
             self._restore_session()
             self._restore_workspace_folder()
+            try:
+                self._recover_autosave()
+            except Exception:
+                pass
         else:
             self._on_tab_changed()
         self.root.after(50, self._sync_scrollbars)
@@ -9079,6 +7268,7 @@ class Notepad:
         self._schedule_external_change_check()
         self.plugin_manager = PluginManager(self)
         self.plugin_manager.load_all()
+        self._schedule_autosave()
     def _set_read_only(self, readonly):
         if readonly and self.macro_recorder.recording:
             self.stop_macro_record()
@@ -9142,22 +7332,16 @@ class Notepad:
             win_state = self.root.state()
         except tk.TclError:
             win_state = "normal"
-        if getattr(self, "fullscreen_on", False):
+        if self.fullscreen_on:
             geo_val = self._pre_fullscreen_geometry or self.cfg.get("window_geometry", "920x660")
         elif win_state in ("zoomed", "iconified"):
             geo_val = self.cfg.get("window_geometry", "920x660")
         else:
             geo_val = self.root.geometry()
         _pm = getattr(self, "plugin_manager", None)
-        _owned_tools = []
-        if _pm is not None:
-            try:
-                _owned_tools = _pm.owned_external_tools()
-            except Exception:
-                _owned_tools = []
-        _owned_ids = {id(o) for o in _owned_tools}
+        _owned_ids = {id(o) for o in _pm.owned_external_tools()} if _pm is not None else set()
         _saved_external_tools = [
-            t for t in getattr(self, "external_tools", [])
+            t for t in self.external_tools
             if id(t) not in _owned_ids
         ]
         save_config({
@@ -9170,34 +7354,34 @@ class Notepad:
             "font_family": self.font_family, "font_size": self.base_font_size,
             "zoom_percent": self.zoom_percent,
             "fold_enabled": self.fold_enabled,
-            "output_height": getattr(self, "output_height", 180),
-            "split_ratio": getattr(self, "_split_ratio", 0.5),
-            "sync_scroll": getattr(self, "sync_scroll_enabled", True),
-            "function_panel_visible": getattr(self, "function_panel_visible", True),
-            "function_panel_width": getattr(self, "_function_panel_width", 250),
-            "symbol_panel_visible": getattr(self, "symbol_panel_visible", False),
-            "symbol_panel_width": getattr(self, "_symbol_panel_width", 280),
-            "workspace_folder": getattr(self, "workspace_folder", ""),
-            "folder_panel_visible": getattr(self, "folder_panel_visible", False),
-            "folder_panel_width": getattr(self, "_folder_panel_width", 240),
+            "output_height": self.output_height,
+            "split_ratio": self._split_ratio,
+            "sync_scroll": self.sync_scroll_enabled,
+            "function_panel_visible": self.function_panel_visible,
+            "function_panel_width": self._function_panel_width,
+            "symbol_panel_visible": self.symbol_panel_visible,
+            "symbol_panel_width": self._symbol_panel_width,
+            "workspace_folder": self.workspace_folder,
+            "folder_panel_visible": self.folder_panel_visible,
+            "folder_panel_width": self._folder_panel_width,
             "window_geometry": geo_val,
             "syntax_enabled": self.syntax_enabled,
             "auto_indent": self.auto_indent,
             "auto_indent_off_by_user": self.auto_indent_off_by_user,
-            "autocomplete_enabled": getattr(self, "autocomplete_enabled", True),
+            "autocomplete_enabled": self.autocomplete_enabled,
             "gplusplus_path": self.gplusplus_path,
-            "compile_args": getattr(self, "compile_args", DEFAULT_COMPILE_ARGS),
-            "run_timeout_seconds": getattr(self, "run_timeout_sec", DEFAULT_RUN_TIMEOUT),
-            "compile_extra_sources": list(getattr(self, "compile_extra_sources", [])),
+            "compile_args": self.compile_args,
+            "run_timeout_seconds": self.run_timeout_sec,
+            "compile_extra_sources": list(self.compile_extra_sources),
             "external_tools": _saved_external_tools,
             "plugins": self.cfg.get("plugins", {}),
-            "user_languages": getattr(self, "user_languages", []),
-            "last_run_command": getattr(self, "last_run_command", ""),
-            "last_run_command_cwd": getattr(self, "last_run_command_cwd", ""),
+            "user_languages": self.user_languages,
+            "last_run_command": self.last_run_command,
+            "last_run_command_cwd": self.last_run_command_cwd,
             "tab_width": self.indent_size,
             "word_highlight": self.word_highlight,
             "custom_theme": self.cfg.get("custom_theme"),
-            "theme_file": getattr(self, "theme_file", "") or "",
+            "theme_file": self.theme_file or "",
             "recent_files": self.cfg.get("recent_files", []),
             "session": self.cfg.get("session"),
         })
@@ -9389,7 +7573,7 @@ class Notepad:
             if i is None:
                 return
             name = langs[i]["name"]
-            box = ModernMessageBox(top, "User Defined Languages",
+            ModernMessageBox(top, "User Defined Languages",
                                    f'Remove user language "{name}"?',
                                    buttons=("Remove", "Cancel"), dark=self.dark_on)
             regrab()
@@ -9415,7 +7599,7 @@ class Notepad:
                 except ValueError as e:
                     errors.append(f"{os.path.basename(p)}: {e}")
             if not defs:
-                box = ModernMessageBox(top, "User Defined Languages",
+                ModernMessageBox(top, "User Defined Languages",
                                        "\n".join(errors) if errors else "No valid language definitions found.",
                                        dark=self.dark_on)
                 regrab()
@@ -9428,12 +7612,12 @@ class Notepad:
                     msg += f", skipped {skipped} invalid"
                 if errors:
                     msg += ".\n" + "\n".join(errors[:4])
-                box = ModernMessageBox(top, "User Defined Languages", msg, dark=self.dark_on)
+                ModernMessageBox(top, "User Defined Languages", msg, dark=self.dark_on)
                 regrab()
         def export_language():
             i = selected_index()
             if i is None:
-                box = ModernMessageBox(top, "User Defined Languages",
+                ModernMessageBox(top, "User Defined Languages",
                                        "Select a language to export.", dark=self.dark_on)
                 regrab()
                 return
@@ -9449,7 +7633,7 @@ class Notepad:
                     json.dump(d, f, ensure_ascii=False, indent=2)
                     f.write("\n")
             except OSError as e:
-                box = ModernMessageBox(top, "User Defined Languages",
+                ModernMessageBox(top, "User Defined Languages",
                                        f"Export failed:\n{e}", dark=self.dark_on)
                 regrab()
         btns = tk.Frame(top, bg=c["bg"])
@@ -9549,12 +7733,6 @@ class Notepad:
         if has_light and not has_dark:
             return "light"
         return "both"
-
-    def _is_theme_dark_only(self):
-        return self._theme_mode() == "dark"
-
-    def _is_theme_light_only(self):
-        return self._theme_mode() == "light"
 
     def _is_theme_single_mode(self):
         return self._theme_mode() in ("dark", "light")
@@ -11134,8 +9312,6 @@ class Notepad:
                 None,
                 ("Select All", "Ctrl+A", self.select_all),
                 ("Search in Bing", "Ctrl+Shift+B", self.search_in_bing),
-                None,
-                ("Export HTML...", "Ctrl+Shift+E", self.export_html),
             ]
         return [
             ("Undo", "Ctrl+Z", self._edit_cmd_undo),
@@ -11190,6 +9366,56 @@ class Notepad:
             return self.core.language_capabilities(getattr(self, "filename", "") or "", forced)
         except Exception:
             return {"highlight": False, "function_list": False, "autocomplete": False}
+    def command_palette_entries(self):
+        entries = []
+        seen = set()
+        for menu in ("File", "Edit", "Format", "Tools", "View", "Plugins"):
+            try:
+                items = self._get_menu_items(menu)
+            except Exception:
+                continue
+            for item in items:
+                if not item or len(item) < 3:
+                    continue
+                label = str(item[0])
+                accel = str(item[1] or "")
+                command = item[2]
+                if not callable(command):
+                    continue
+                state_getter = item[3] if len(item) >= 4 and callable(item[3]) else None
+                disabled_getter = item[4] if len(item) >= 5 and callable(item[4]) else None
+                key = (menu, label, accel, id(command))
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append({
+                    "menu": menu,
+                    "label": label,
+                    "accel": accel,
+                    "command": command,
+                    "state_getter": state_getter,
+                    "disabled_getter": disabled_getter,
+                })
+        return entries
+    def _run_command_palette_entry(self, entry):
+        command = entry.get("command") if isinstance(entry, dict) else None
+        if callable(command):
+            command()
+    def show_command_palette(self, event=None):
+        dlg = getattr(self, "_command_palette_dialog", None)
+        try:
+            if dlg is not None and dlg.winfo_exists():
+                dlg.deiconify()
+                dlg.lift()
+                dlg.entry.focus_set()
+                return "break"
+        except tk.TclError:
+            pass
+        self._command_palette_dialog = CommandPaletteDialog(
+            self.root, self.command_palette_entries(), dark=self.dark_on,
+            on_execute=self._run_command_palette_entry,
+        )
+        return "break"
     def _get_menu_items(self, name):
         canonical = name
         for menu_name in PLUGIN_MENU_NAMES:
@@ -11234,7 +9460,6 @@ class Notepad:
                 ("New Window", "Ctrl+Shift+N", self.new_app_window),
                 ("Open Tab in New Window", "", self.open_current_tab_in_new_window),
                 ("Open...", "Ctrl+O", self.open_file),
-                ("Open Binary File...", "", self.open_binary_file_dialog),
                 ("Open Folder...", "Ctrl+Alt+O", self.open_workspace_folder),
                 ("Close Folder", "", self.close_workspace_folder, None, lambda: not self.workspace_folder),
                 None,
@@ -11243,7 +9468,7 @@ class Notepad:
                 ("Save", "Ctrl+S", self.save_file, None, lambda: self.read_only_mode),
                 ("Save All", "Ctrl+Alt+Shift+S", self.save_all),
                 ("Save As...", "Ctrl+Shift+S", self.save_as),
-                ("Export HTML...", "Ctrl+Shift+E", self.export_html),
+                ("Local History...", "", self.show_local_history),
                 None,
                 ("Close Tab", "Ctrl+W", self.close_tab),
                 ("Unlock Edit", "", self.unlock_editing, None, lambda: not self.read_only_mode),
@@ -11317,8 +9542,6 @@ class Notepad:
                 ("Theme Selector...", "", self.show_theme_selector),
                 ("Import Theme...", "", self.import_theme_dialog),
                 None,
-                ("Compare Two Files...", "", self.show_file_compare),
-                None,
                 ("Set g++ executable path...", "", self.set_gpp_path),
                 ("Build Settings...", "", self.show_build_settings),
                 None,
@@ -11338,7 +9561,7 @@ class Notepad:
                     items.append((f"Run: {tool.get('name', 'Tool')}", "", lambda t=tool: self.run_external_tool(t)))
             items.extend([
                 None,
-                ("Macro Recording", "Ctrl+Shift+R", self.toggle_macro_record,
+                ("Macro Recording", "Ctrl+Alt+Shift+R", self.toggle_macro_record,
                  lambda: self.macro_recorder.recording),
                 ("Play Macro", "Ctrl+Shift+M", self.play_macro, None,
                  lambda: self.read_only_mode or not self.macro_recorder.has_ops()),
@@ -11392,11 +9615,11 @@ class Notepad:
                  lambda: self.auto_theme,
                  lambda: self._is_theme_single_mode()),
                 None,
-                ("Preview Markdown", "Ctrl+Shift+P", self.preview_markdown),
-                None,
                 (f"Zoom In  [{self.zoom_percent}%]", "Ctrl++", lambda: self.zoom(10)),
                 ("Zoom Out", "Ctrl+-", lambda: self.zoom(-10)),
                 ("Reset Zoom (100%)", "Ctrl+0", self.reset_zoom),
+                None,
+                ("Command Palette...", "Ctrl+Shift+R", self.show_command_palette),
             ]
         return []
     def set_gpp_path(self):
@@ -11406,7 +9629,7 @@ class Notepad:
         dlg.resizable(False, False)
         c = DARK if self.dark_on else LIGHT
         dlg.configure(bg=c["bg"])
-        
+
         tk.Label(dlg, text="Path to g++ :", bg=c["bg"], fg=c["fg"], font=("Segoe UI",9)).pack(padx=18, pady=(14,8))
         row_frame = tk.Frame(dlg, bg=c["bg"])
         row_frame.pack(padx=18, pady=4, fill="x")
@@ -11415,7 +9638,7 @@ class Notepad:
         entry.grid(row=0, column=0, sticky="ew")
         entry.insert(0, self.gplusplus_path)
         entry.focus_set()
-        
+
         def browse():
             cur_val = entry.get().strip()
             init_dir = os.path.dirname(cur_val) if os.path.isfile(cur_val) else None
@@ -11423,11 +9646,11 @@ class Notepad:
             if sel:
                 entry.delete(0, tk.END)
                 entry.insert(0, os.path.normpath(sel))
-                
+
         def get_c(): return DARK if self.dark_on else LIGHT
         btn_browse, _ = create_flat_button(row_frame, "Browse", browse, get_c)
         btn_browse.grid(row=0, column=1, padx=(8,0))
-        
+
         def ok():
             val = entry.get().strip()
             if val:
@@ -11439,7 +9662,7 @@ class Notepad:
         frm.pack(pady=(14, 15), padx=18, fill="x")
         frm.grid_columnconfigure(0, weight=1)
         frm.grid_columnconfigure(1, weight=1)
-        
+
         btn_ok, _ = create_flat_button(frm, "OK", ok, get_c)
         btn_ok.grid(row=0, column=0, sticky="ew", padx=4)
         btn_cancel, _ = create_flat_button(frm, "Cancel", dlg.destroy, get_c)
@@ -11603,12 +9826,8 @@ class Notepad:
         target = get_user_themes_dir()
         try:
             os.makedirs(target, exist_ok=True)
-            if hasattr(os, "startfile"):
-                os.startfile(target)
-            else:
-                import subprocess
-                subprocess.Popen(["xdg-open", target])
-        except Exception as e:
+            os.startfile(target)
+        except OSError as e:
             ModernMessageBox(self.root, "Theme Error",
                              f"Failed to open themes folder:\n{e}", dark=self.dark_on)
     def show_theme_selector(self, event=None):
@@ -11672,16 +9891,16 @@ class Notepad:
         dlg.resizable(False, False)
         c = DARK if self.dark_on else LIGHT
         dlg.configure(bg=c["bg"])
-        
+
         tk.Label(dlg, text="Tab width in spaces (1 - 10):", bg=c["bg"], fg=c["fg"], font=("Segoe UI", 9)).pack(padx=20, pady=(15, 5))
         var = tk.StringVar(value=str(self.indent_size))
         entry = tk.Entry(dlg, textvariable=var, width=10, bg=c["entry_bg"], fg=c["fg"], insertbackground=c["fg"], relief="flat", highlightthickness=1, highlightbackground=c["entry_border"], highlightcolor=c["active_bg"], font=("Segoe UI", 9))
         entry.pack(padx=20, pady=5)
         entry.select_range(0, tk.END)
         entry.focus_set()
-        
+
         def get_c(): return DARK if self.dark_on else LIGHT
-        
+
         def ok():
             raw = var.get().strip()
             try:
@@ -11698,7 +9917,7 @@ class Notepad:
         frm.pack(pady=(14, 15), padx=20, fill="x")
         frm.grid_columnconfigure(0, weight=1)
         frm.grid_columnconfigure(1, weight=1)
-        
+
         btn_ok, _ = create_flat_button(frm, "OK", ok, get_c)
         btn_ok.grid(row=0, column=0, sticky="ew", padx=4)
         btn_cancel, _ = create_flat_button(frm, "Cancel", dlg.destroy, get_c)
@@ -11738,23 +9957,17 @@ class Notepad:
         try:
             return data.decode("utf-8")
         except UnicodeDecodeError:
-            try:
-                return data.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
-            except Exception:
-                return data.decode("utf-8", errors="replace")
+            return data.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
     def _run_capture_command(self, command, cwd=None):
         if isinstance(command, (list, tuple)):
-            kwargs = {"cwd": cwd, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
-            if sys.platform.startswith("win"):
-                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-            proc = subprocess.Popen(list(command), **kwargs)
-        elif sys.platform.startswith("win"):
-            proc = subprocess.Popen(f"chcp 65001 >nul && {command}", shell=True, cwd=cwd,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            proc = subprocess.Popen(
+                list(command), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW)
         else:
-            proc = subprocess.Popen(command, shell=True, cwd=cwd,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.Popen(
+                f"chcp 65001 >nul && {command}", shell=True, cwd=cwd,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW)
         stdout_bytes, stderr_bytes = proc.communicate()
         return proc.returncode, self._decode_process_output(stdout_bytes), self._decode_process_output(stderr_bytes)
     def _split_compile_args(self, text=None):
@@ -11763,12 +9976,12 @@ class Notepad:
         if not raw:
             return []
         try:
-            tokens = shlex.split(raw, posix=(os.name != "nt"))
+            tokens = shlex.split(raw, posix=False)
         except ValueError:
             tokens = raw.split()
         out = []
         for tok in tokens:
-            if os.name == "nt" and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
                 tok = tok[1:-1]
             if tok:
                 out.append(tok)
@@ -12015,7 +10228,7 @@ class Notepad:
             ]
             self._show_output_list(rows)
             return False
-        out_exe = os.path.splitext(src)[0] + (".exe" if sys.platform.startswith("win") else ".out")
+        out_exe = os.path.splitext(src)[0] + ".exe"
         if not self._save_build_sources(sources):
             return False
         cmd = [self.gplusplus_path, *sources, "-o", out_exe,
@@ -12056,7 +10269,7 @@ class Notepad:
             return False
         src = os.path.abspath(self.filename)
         out_exe = getattr(self, "_last_build_out_exe", None) or (
-            os.path.splitext(src)[0] + (".exe" if sys.platform.startswith("win") else ".out"))
+            os.path.splitext(src)[0] + ".exe")
         base_dir = os.path.dirname(src)
         if not os.path.isfile(out_exe):
             self._show_output_text(f"Executable not found:\n{out_exe}")
@@ -12135,7 +10348,7 @@ class Notepad:
         self._show_run_view()
         self._run_queue = queue.Queue()
         self._run_decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform.startswith("win") else 0
+        creationflags = subprocess.CREATE_NO_WINDOW
         try:
             proc = subprocess.Popen(
                 [exe_path], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -12240,15 +10453,14 @@ class Notepad:
                 return
         except Exception:
             pass
-        if sys.platform.startswith("win"):
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-                    creationflags=subprocess.CREATE_NO_WINDOW)
-                return
-            except Exception:
-                pass
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            return
+        except Exception:
+            pass
         try:
             proc.terminate()
             try:
@@ -12367,14 +10579,11 @@ class Notepad:
     def run_compiled_program(self, event=None):
         if not self.filename or not detect_cpp(self.filename): return
         src = os.path.abspath(self.filename)
-        out_exe = os.path.splitext(src)[0] + (".exe" if sys.platform.startswith("win") else ".out")
+        out_exe = os.path.splitext(src)[0] + ".exe"
         if not os.path.exists(out_exe):
             if not self.compile_cpp_file(): return
         try:
-            if sys.platform.startswith("win"):
-                subprocess.Popen(["cmd", "/k", out_exe], cwd=os.path.dirname(out_exe))
-            else:
-                subprocess.Popen(["x-terminal-emulator", "-e", out_exe], cwd=os.path.dirname(out_exe))
+            subprocess.Popen(["cmd", "/k", out_exe], cwd=os.path.dirname(out_exe))
         except Exception as e:
             ModernMessageBox(self.root, "Run Error", f"Failed to run executable:\n{str(e)}", dark=self.dark_on)
     def _tool_placeholder_values(self, file_path=None):
@@ -12419,8 +10628,6 @@ class Notepad:
             token = m.group(1).lower()
             return str(vals.get(token, m.group(0)))
         return TOOL_PLACEHOLDER_RE.sub(repl, str(text or ""))
-    def _expand_tool_command(self, template, file_path=None):
-        return self._expand_tool_text(template, self._tool_placeholder_values(file_path))
     def _command_uses_file(self, template):
         toks = {m.group(1).lower() for m in TOOL_PLACEHOLDER_RE.finditer(template or "")}
         return bool(toks & {"file", "file_name", "name", "file_stem", "stem", "file_ext", "line", "col"})
@@ -12516,8 +10723,6 @@ class Notepad:
                              relief="flat", highlightthickness=1, highlightbackground=c["entry_border"],
                              highlightcolor=c["active_bg"], font=("Consolas", 9), width=72)
         cwd_entry.pack(padx=18, pady=4, fill="x")
-        tk.Label(dlg, text=TOOL_PLACEHOLDER_HINT, bg=c["bg"], fg=c["line_num_fg"], font=("Segoe UI", 8),
-                 anchor="w", justify="left").pack(padx=18, pady=(4, 8), fill="x")
         save_var = tk.BooleanVar(value=True)
         ModernCheckbox(dlg, "Save current file before running", save_var, dark=self.dark_on).pack(anchor="w", padx=18, pady=(0, 10))
         frm = tk.Frame(dlg, bg=c["bg"])
@@ -13177,14 +11382,21 @@ class Notepad:
                 self._spawned_windows = spawned
             spawned.append(app)
             def on_close(w=win, a=app):
+                try:
+                    a._history_snapshot_all_before_close()
+                except Exception:
+                    pass
                 a._app_running = False
+                try:
+                    a._cancel_autosave()
+                except Exception:
+                    pass
                 try:
                     a._cancel_pending_loads()
                 except Exception:
                     pass
                 for cancel_fn in ("_cancel_whitespace_jobs", "_cancel_word_jobs",
-                                  "_cancel_function_scan", "_cancel_bracket_match", "_cancel_ac_job",
-                                  "_cancel_md_preview_scan"):
+                                  "_cancel_function_scan", "_cancel_bracket_match", "_cancel_ac_job"):
                     try:
                         getattr(a, cancel_fn)()
                     except Exception:
@@ -13524,6 +11736,7 @@ class Notepad:
                 modified = bool(tab.get("modified", False))
                 entry = {
                     "path": path,
+                    "doc_id": self._ensure_doc_id(tab),
                     "cursor": cursor,
                     "scroll": round(max(0.0, min(1.0, scroll)), 6),
                     "modified": modified,
@@ -13558,6 +11771,472 @@ class Notepad:
         except Exception:
             pass
         self._dump_and_save_cfg()
+    def _ensure_doc_id(self, tab):
+        if not isinstance(tab, dict):
+            return uuid.uuid4().hex
+        doc_id = tab.get("doc_id")
+        if not doc_id:
+            doc_id = uuid.uuid4().hex
+            tab["doc_id"] = doc_id
+        return doc_id
+    def _active_tab(self):
+        try:
+            if self.tabs:
+                idx = self.notebook.index(self.notebook.select())
+                if 0 <= idx < len(self.tabs):
+                    return self.tabs[idx]
+        except Exception:
+            pass
+        return None
+    def _history_key_for_tab(self, tab):
+        path = tab.get("filename") if isinstance(tab, dict) else None
+        if path:
+            return _doc_key_for_path(path)
+        return "doc_" + self._ensure_doc_id(tab)
+    def _history_doc_dir(self, key):
+        return os.path.join(_history_root(), key)
+    def _history_load_index(self, key):
+        path = os.path.join(self._history_doc_dir(key), "index.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return [e for e in data if isinstance(e, dict)]
+        except Exception:
+            pass
+        return []
+    def _history_save_index(self, key, entries):
+        d = self._history_doc_dir(key)
+        try:
+            os.makedirs(d, exist_ok=True)
+            _atomic_write_json(os.path.join(d, "index.json"), entries)
+            keep = {e.get("file") for e in entries if e.get("file")}
+            for fn in os.listdir(d):
+                if fn == "index.json" or fn in keep or not fn.endswith(".txt"):
+                    continue
+                try:
+                    os.remove(os.path.join(d, fn))
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    def _history_snapshot(self, tab=None, content=None, label="Snapshot", key=None):
+        if key is None:
+            if tab is None:
+                tab = self._active_tab()
+            if tab is None:
+                return None
+            key = self._history_key_for_tab(tab)
+        if content is None:
+            if tab is None:
+                tab = self._active_tab()
+            txt = tab.get("text") if tab is not None else None
+            if txt is None:
+                return None
+            try:
+                content = txt.get("1.0", "end-1c")
+            except tk.TclError:
+                return None
+        content = str(content)
+        digest = hashlib.sha1(content.encode("utf-8", "surrogatepass")).hexdigest()
+        try:
+            entries = self._history_load_index(key)
+            if entries and entries[0].get("sha1") == digest:
+                return None
+            d = self._history_doc_dir(key)
+            os.makedirs(d, exist_ok=True)
+            sid = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+            fname = sid + ".txt"
+            _atomic_write_text(os.path.join(d, fname), content)
+            entry = {"id": sid, "ts": time.time(), "label": str(label), "sha1": digest, "chars": len(content), "file": fname}
+            entries.insert(0, entry)
+            entries = entries[:HISTORY_LIMIT]
+            self._history_save_index(key, entries)
+            return entry
+        except Exception:
+            return None
+    def _history_read_snapshot(self, key, entry):
+        if not isinstance(entry, dict):
+            return None
+        fname = entry.get("file")
+        if not fname or os.path.basename(fname) != fname:
+            return None
+        try:
+            with open(os.path.join(self._history_doc_dir(key), fname), "r", encoding="utf-8", newline="") as f:
+                return f.read()
+        except Exception:
+            return None
+    def _history_capture_existing_file(self, path, tab=None):
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            content, _enc, _disp, _le = self._read_text(path, self.core)
+            content = content.replace("\r\n", "\n")
+        except Exception:
+            return None
+        return self._history_snapshot(tab=tab, content=content, label="Before save", key=_doc_key_for_path(path))
+    def _history_snapshot_close(self, tab):
+        if not isinstance(tab, dict) or tab.get("read_only"):
+            return None
+        if not tab.get("filename") and not tab.get("modified"):
+            txt = tab.get("text")
+            if txt is None:
+                return None
+            try:
+                if txt.get("1.0", "end-1c") == "":
+                    return None
+            except tk.TclError:
+                return None
+        return self._history_snapshot(tab, label="Before close")
+    def _history_snapshot_all_before_close(self):
+        for tab in list(self._all_tabs()):
+            try:
+                self._history_snapshot_close(tab)
+            except Exception:
+                pass
+    def _history_migrate(self, old_key, new_key):
+        if not old_key or not new_key or old_key == new_key:
+            return
+        old_dir = self._history_doc_dir(old_key)
+        if not os.path.isdir(old_dir):
+            return
+        old_entries = self._history_load_index(old_key)
+        new_entries = self._history_load_index(new_key)
+        new_dir = self._history_doc_dir(new_key)
+        seen = {e.get("sha1") for e in new_entries if e.get("sha1")}
+        merged = list(new_entries)
+        try:
+            os.makedirs(new_dir, exist_ok=True)
+            for e in old_entries:
+                if e.get("sha1") in seen:
+                    continue
+                src_name = e.get("file")
+                if not src_name or os.path.basename(src_name) != src_name:
+                    continue
+                src = os.path.join(old_dir, src_name)
+                if not os.path.isfile(src):
+                    continue
+                dst_name = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.txt"
+                shutil.copyfile(src, os.path.join(new_dir, dst_name))
+                ne = dict(e)
+                ne["file"] = dst_name
+                merged.append(ne)
+                seen.add(e.get("sha1"))
+            merged.sort(key=lambda x: float(x.get("ts", 0) or 0), reverse=True)
+            merged = merged[:HISTORY_LIMIT]
+            self._history_save_index(new_key, merged)
+        except Exception:
+            pass
+        finally:
+            try:
+                shutil.rmtree(old_dir, ignore_errors=True)
+            except Exception:
+                pass
+    def show_local_history(self, event=None):
+        tab = self._active_tab()
+        if tab is None:
+            return "break"
+        key = self._history_key_for_tab(tab)
+        entries = self._history_load_index(key)
+        dlg = LocalHistoryDialog(self.root, entries, lambda e: self._history_read_snapshot(key, e), dark=self.dark_on)
+        if dlg.result:
+            entry = None
+            for item in entries:
+                if item.get("id") == dlg.result:
+                    entry = item
+                    break
+            content = self._history_read_snapshot(key, entry) if entry is not None else None
+            if content is not None:
+                self._restore_history_content(tab, content)
+        return "break"
+    def _restore_history_content(self, tab, content):
+        txt = tab.get("text")
+        if txt is None:
+            return False
+        try:
+            if not txt.winfo_exists():
+                return False
+        except tk.TclError:
+            return False
+        self._history_snapshot(tab, label="Before restore")
+        try:
+            self._mc_clear(txt, refresh_status=False)
+        except Exception:
+            pass
+        try:
+            txt.configure(undo=False)
+            txt.delete("1.0", tk.END)
+            if content:
+                txt.insert("1.0", content)
+        except tk.TclError:
+            return False
+        finally:
+            try:
+                txt.configure(undo=True)
+                txt.edit_reset()
+                txt.edit_modified(False)
+            except tk.TclError:
+                pass
+        tab["clean_text"] = None
+        tab["modified"] = True
+        tab["line_states"] = []
+        tab["fold_starts"] = {}
+        try:
+            tab["folded_starts"].clear()
+            tab["folded_marks"] = []
+            txt.tag_remove("folded", "1.0", tk.END)
+        except Exception:
+            pass
+        pane = self._pane_for_tab(tab)
+        if pane is not None:
+            try:
+                idx = pane["tabs"].index(tab)
+                self._update_tab_label(idx, pane)
+            except Exception:
+                pass
+            try:
+                self._activate_tab_sync(pane, tab)
+            except Exception:
+                pass
+        try:
+            if tab in self.tabs and pane is self._active_pane:
+                idx = self.tabs.index(tab)
+                self.modified = True
+                self._update_tab_label(idx)
+                self._update_title()
+            self._highlight_code()
+            self._update_line_numbers()
+            self._update_status()
+        except Exception:
+            pass
+        try:
+            self._autosave_now()
+        except Exception:
+            pass
+        return True
+    def _schedule_autosave(self):
+        if not getattr(self, "_app_running", True):
+            return
+        tid = getattr(self, "_autosave_id", None)
+        if tid is not None:
+            try:
+                self.root.after_cancel(tid)
+            except Exception:
+                pass
+        try:
+            self._autosave_id = self.root.after(AUTOSAVE_INTERVAL_MS, self._autosave_tick)
+        except Exception:
+            self._autosave_id = None
+    def _autosave_tick(self):
+        self._autosave_id = None
+        if not getattr(self, "_app_running", True):
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
+            self._autosave_now()
+        except Exception:
+            pass
+        self._schedule_autosave()
+    def _autosave_now(self):
+        if not getattr(self, "_app_running", True):
+            return 0
+        d = _autosave_dir()
+        manifest_path = os.path.join(d, "manifest.json")
+        entries = []
+        live_files = set()
+        panes = getattr(self, "_panes", None) or [{"tabs": getattr(self, "tabs", [])}]
+        for pane_idx, pane in enumerate(panes):
+            for tab in list(pane.get("tabs", [])):
+                txt = tab.get("text")
+                if txt is None:
+                    continue
+                try:
+                    if not txt.winfo_exists():
+                        continue
+                    content = txt.get("1.0", "end-1c")
+                    cursor = txt.index(tk.INSERT)
+                    yv = txt.yview()
+                    scroll = float(yv[0]) if yv else 0.0
+                except tk.TclError:
+                    continue
+                path = tab.get("filename")
+                modified = bool(tab.get("modified", False))
+                if not path and not modified and content == "":
+                    continue
+                doc_id = self._ensure_doc_id(tab)
+                digest = hashlib.sha1(content.encode("utf-8", "surrogatepass")).hexdigest()
+                fname = doc_id + ".txt"
+                fpath = os.path.join(d, fname)
+                if self._autosave_hashes.get(doc_id) != digest or not os.path.isfile(fpath):
+                    _atomic_write_text(fpath, content)
+                    self._autosave_hashes[doc_id] = digest
+                live_files.add(fname)
+                entries.append({
+                    "doc_id": doc_id,
+                    "path": path,
+                    "content_file": fname,
+                    "cursor": cursor,
+                    "scroll": round(max(0.0, min(1.0, scroll)), 6),
+                    "modified": modified,
+                    "forced_lexer": tab.get("forced_lexer_name"),
+                    "encoding": tab.get("encoding", "utf-8"),
+                    "encoding_display": tab.get("encoding_display", "UTF-8"),
+                    "line_ending": tab.get("line_ending", "LF"),
+                    "pane": pane_idx,
+                })
+        if not entries:
+            self._clear_autosave_store()
+            return 0
+        os.makedirs(d, exist_ok=True)
+        for fn in os.listdir(d):
+            if fn == "manifest.json" or not fn.endswith(".txt"):
+                continue
+            if fn not in live_files:
+                try:
+                    os.remove(os.path.join(d, fn))
+                except OSError:
+                    pass
+        _atomic_write_json(manifest_path, {"version": 1, "timestamp": time.time(), "tabs": entries})
+        return len(entries)
+    def _autosave_remove_entry(self, tab):
+        if not isinstance(tab, dict):
+            return
+        doc_id = tab.get("doc_id")
+        if not doc_id:
+            return
+        self._autosave_hashes.pop(doc_id, None)
+        d = _autosave_dir()
+        manifest_path = os.path.join(d, "manifest.json")
+        if not os.path.isfile(manifest_path):
+            return
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            tabs = data.get("tabs") if isinstance(data, dict) else None
+            if not isinstance(tabs, list):
+                return
+            kept = [e for e in tabs if not (isinstance(e, dict) and e.get("doc_id") == doc_id)]
+            if len(kept) == len(tabs):
+                return
+            try:
+                os.remove(os.path.join(d, doc_id + ".txt"))
+            except OSError:
+                pass
+            if kept:
+                _atomic_write_json(manifest_path, {"version": 1, "timestamp": time.time(), "tabs": kept})
+            else:
+                self._clear_autosave_store()
+        except Exception:
+            pass
+    def _cancel_autosave(self):
+        tid = getattr(self, "_autosave_id", None)
+        if tid is not None:
+            try:
+                self.root.after_cancel(tid)
+            except Exception:
+                pass
+            self._autosave_id = None
+    def _clear_autosave_store(self):
+        d = _autosave_dir()
+        try:
+            for fn in os.listdir(d):
+                try:
+                    os.remove(os.path.join(d, fn))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+        try:
+            self._autosave_hashes.clear()
+        except Exception:
+            pass
+    def _recover_autosave(self):
+        d = _autosave_dir()
+        manifest_path = os.path.join(d, "manifest.json")
+        if not os.path.isfile(manifest_path):
+            return 0
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return 0
+        tabs_meta = data.get("tabs") if isinstance(data, dict) else None
+        if not isinstance(tabs_meta, list):
+            return 0
+        used_tabs = set()
+        restored = []
+        for entry in tabs_meta:
+            if not isinstance(entry, dict):
+                continue
+            fname = entry.get("content_file")
+            if not fname or os.path.basename(fname) != fname:
+                continue
+            try:
+                with open(os.path.join(d, fname), "r", encoding="utf-8", newline="") as f:
+                    content = f.read()
+            except Exception:
+                continue
+            path = entry.get("path")
+            doc_id = entry.get("doc_id")
+            tab = None
+            if path:
+                _pane, found = self._find_existing_tab_for_path(path)
+                if found is not None and id(found) not in used_tabs:
+                    tab = found
+            if tab is None and doc_id:
+                for cand in self._all_tabs():
+                    if id(cand) not in used_tabs and cand.get("doc_id") == doc_id:
+                        tab = cand
+                        break
+            if tab is None and not path:
+                for cand in self._all_tabs():
+                    if id(cand) in used_tabs or cand.get("filename") or cand.get("modified"):
+                        continue
+                    ctxt = cand.get("text")
+                    if ctxt is None:
+                        continue
+                    try:
+                        if ctxt.winfo_exists() and ctxt.get("1.0", "end-1c") == "":
+                            tab = cand
+                            break
+                    except tk.TclError:
+                        continue
+            if tab is None:
+                tab = self.add_new_tab()
+            payload = {
+                "path": path,
+                "content": content,
+                "modified": bool(entry.get("modified", True)),
+                "forced_lexer": entry.get("forced_lexer"),
+                "encoding": entry.get("encoding", "utf-8"),
+                "encoding_display": entry.get("encoding_display", "UTF-8"),
+                "line_ending": entry.get("line_ending", "LF"),
+                "read_only": False,
+            }
+            try:
+                self._fill_tab_from_payload(tab, payload, select=False)
+                tab["doc_id"] = str(doc_id or tab.get("doc_id") or uuid.uuid4().hex)
+                tab["_pending_session_restore"] = {"cursor": entry.get("cursor"), "scroll": entry.get("scroll", 0.0)}
+                if not tab.get("_loading_async"):
+                    self._apply_tab_restore_state(tab)
+                used_tabs.add(id(tab))
+                restored.append(tab)
+            except Exception:
+                continue
+        if restored:
+            try:
+                self._on_tab_changed()
+            except Exception:
+                pass
+        return len(restored)
     def _apply_tab_restore_state(self, tab, cursor=None, scroll=None):
         state = tab.get("_pending_session_restore") or {}
         if cursor is None:
@@ -13681,6 +12360,7 @@ class Notepad:
                         forced = entry.get("forced_lexer")
                         if forced:
                             tab["forced_lexer_name"] = forced
+                        tab["doc_id"] = str(entry.get("doc_id") or tab.get("doc_id") or uuid.uuid4().hex)
                         tab["_pending_session_restore"] = {"cursor": cursor, "scroll": scroll}
                         if not tab.get("_loading_async"):
                             self._apply_tab_restore_state(tab)
@@ -13711,16 +12391,16 @@ class Notepad:
             self.add_new_tab()
     def add_new_tab(self, filename=None):
         c = DARK if self.dark_on else LIGHT
-        
+
         frame = tk.Frame(self.notebook, bg=c["bg"])
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
-        
+
         line_numbers = tk.Canvas(frame, width=40, highlightthickness=0, bd=0, bg=c["line_num_bg"])
         line_numbers.bind("<Button-1>", self._on_gutter_click)
         line_numbers.bind("<Button-3>", self._on_gutter_right_click)
         line_numbers.grid(row=0, column=0, sticky="ns")
-        
+
         text = tk.Text(frame, undo=True, maxundo=-1, wrap="word" if self.wrap_on else "none", 
                        font=(self.font_family, self.font_size), padx=12, pady=8, insertwidth=2, 
                        relief="flat", borderwidth=0, highlightthickness=0,
@@ -13728,7 +12408,7 @@ class Notepad:
                        selectbackground=c["select_bg"], selectforeground=c["select_fg"])
         text.grid(row=0, column=1, sticky="nsew")
         line_numbers.bind("<Button-1>", lambda e, t=text: self._ensure_widget_pane_active(t), add="+")
-        
+
         vbar = ModernScrollbar(frame, orient=tk.VERTICAL, command=text.yview)
         vbar.grid(row=0, column=2, sticky="ns")
         hbar = ModernScrollbar(frame, orient=tk.HORIZONTAL, command=text.xview)
@@ -13773,6 +12453,7 @@ class Notepad:
             "line_states": [], "fold_starts": {}, "folded_starts": set(),
             "folded_marks": [],
             "bookmarks": [], "clean_text": "",
+            "doc_id": uuid.uuid4().hex,
         }
         self.tabs.append(tab_data)
         self._bind_text_events(text)
@@ -13864,6 +12545,16 @@ class Notepad:
         if not self._confirm_discard():
             return "break"
         pane = self._active_pane
+        tab = self.tabs[idx] if 0 <= idx < len(self.tabs) else None
+        if tab is not None:
+            try:
+                self._history_snapshot_close(tab)
+            except Exception:
+                pass
+            try:
+                self._autosave_remove_entry(tab)
+            except Exception:
+                pass
         is_right = len(self._panes) > 1 and pane is not self._panes[0]
         self._remove_tab_at(pane, idx, ensure_nonempty=not is_right)
         if len(self._panes) == 1 and self.tabs:
@@ -13897,7 +12588,7 @@ class Notepad:
         text.bind("<Return>", self._on_return_dispatch, add="+")
         text.bind("<Button-3>", self._show_context_menu)
         text.bind("<Control-Button-1>", self._mc_on_mouse_add, add="+")
-        text.bind("<Alt-Button-1>", self._mc_on_mouse_add, add="+")
+        text.bind("<Alt-Button-1>", self._mc_on_box_press)
         text.bind("<Button-1>", self._mc_on_mouse_click, add="+")
         text.bind("<ButtonRelease-1>", self._update_word_highlight, add="+")
         text.bind("<KeyRelease>", self._update_word_highlight, add="+")
@@ -13918,6 +12609,8 @@ class Notepad:
         text.bind("<Alt-Down>", self.move_line_down)
         text.bind("<ButtonRelease-1>", self._macro_record_cursor_state, add="+")
         text.bind("<KeyRelease>", self._macro_record_cursor_state, add="+")
+        text.bind("<B1-Motion>", self._mc_on_box_drag, add="+")
+        text.bind("<ButtonRelease-1>", self._mc_on_box_release, add="+")
 
         text.bind("<Key>", self._mc_on_key, add="+")
         text.bind("<Key>", self._auto_pair_char, add="+")
@@ -13974,7 +12667,7 @@ class Notepad:
         self.output_frame.grid_propagate(False)
         self.output_frame.pack_propagate(False)
         self.output_frame.grid_remove()
-        
+
         self.output_header = tk.Frame(self.output_frame)
         self.output_header.pack(fill="x")
         self.output_title = tk.Label(self.output_header, text="Output", font=("Segoe UI", 9, "bold"), anchor="w")
@@ -14173,7 +12866,7 @@ class Notepad:
         bar.columnconfigure(0, weight=1)
         self.status_bar = bar
         self.root.rowconfigure(4, minsize=24)
-        
+
         self.status_left = tk.Label(bar, text="", anchor="w", padx=12, pady=3, relief="flat", bd=0, font=("Segoe UI", 9))
         self.status_left.grid(row=0, column=0, sticky="ew")
         self.status_right = tk.Label(bar, text="", anchor="e", padx=12, pady=3, relief="flat", bd=0, font=("Segoe UI", 9))
@@ -16690,12 +15383,9 @@ class Notepad:
             self._refresh_visible_gutters()
             self._apply_tab_width()
             self._highlight_code()
-        for win in list(getattr(self, "_binary_windows", {}).values()):
-            try:
-                if win.winfo_exists():
-                    win.apply_theme(self.dark_on)
-            except tk.TclError:
-                pass
+        pm = getattr(self, "plugin_manager", None)
+        if pm is not None:
+            pm.notify_theme_change(self.dark_on)
         self.create_app_icon()
         set_win_title_theme(self.root, self.dark_on)
         try:
@@ -16803,6 +15493,8 @@ class Notepad:
             self._mc_remove_entry(t, c)
         try:
             t._mc_extra = []
+            t._box_sel = None
+            t._box_drag = None
         except Exception:
             pass
         try:
@@ -17038,6 +15730,11 @@ class Notepad:
         t = self._mc_ensure(self.text)
         if t is None:
             return {"ok": 0, "handled": 0}
+        if cmd not in ("box_select", "copy"):
+            try:
+                t._box_sel = None
+            except Exception:
+                pass
         core = self.core
         try:
             text = t.get("1.0", "end-1c")
@@ -17145,9 +15842,106 @@ class Notepad:
     def _mc_on_mouse_click(self, event=None):
         t = getattr(event, "widget", None) if event is not None else None
         t = t or getattr(self, "text", None)
-        if t is not None and self._mc_has_extras(t):
-            self._mc_clear(t)
+        if t is not None:
+            try:
+                t._box_sel = None
+                t._box_drag = None
+            except Exception:
+                pass
+            if self._mc_has_extras(t):
+                self._mc_clear(t)
         return None
+
+    def _mc_clear_box(self, text=None, refresh_status=True):
+        t = self._mc_ensure(text)
+        if t is None:
+            return
+        try:
+            t.tag_remove("sel", "1.0", tk.END)
+        except tk.TclError:
+            pass
+        t._box_sel = None
+        t._box_drag = None
+        self._mc_clear(t, refresh_status=refresh_status)
+
+    def _mc_box_select(self, t, al, ac, bl, bc):
+        if self.read_only_mode:
+            return False
+        res = self._mc_run("box_select", arg=f"{int(al)},{int(ac)},{int(bl)},{int(bc)}", see=False)
+        if res and res.get("ok") and res.get("handled"):
+            t._box_sel = (int(al), int(ac), int(bl), int(bc))
+            return True
+        return False
+
+    def _mc_on_box_press(self, event=None):
+        if event is None:
+            return "break"
+        t = getattr(event, "widget", None) or self.text
+        try:
+            self._ensure_widget_pane_active(t)
+        except Exception:
+            pass
+        t = self.text
+        if self.read_only_mode:
+            return "break"
+        self._ac_close()
+        try:
+            idx = t.index(f"@{event.x},{event.y}")
+        except tk.TclError:
+            return "break"
+        line, col = self._mc_parse_idx(idx)
+        t._box_drag = {"x": int(event.x), "y": int(event.y), "al": line, "ac": col, "dragging": False}
+        try:
+            t.focus_set()
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _mc_on_box_drag(self, event=None):
+        if event is None:
+            return None
+        t = getattr(event, "widget", None) or self.text
+        d = getattr(t, "_box_drag", None)
+        if d is None or t is not self.text:
+            return None
+        if not d.get("dragging"):
+            if max(abs(int(event.x) - d["x"]), abs(int(event.y) - d["y"])) < 3:
+                return "break"
+            d["dragging"] = True
+        try:
+            idx = t.index(f"@{event.x},{event.y}")
+        except tk.TclError:
+            return "break"
+        line, col = self._mc_parse_idx(idx)
+        self._mc_box_select(t, d["al"], d["ac"], line, col)
+        return "break"
+
+    def _mc_on_box_release(self, event=None):
+        if event is None:
+            return None
+        t = getattr(event, "widget", None)
+        if t is None:
+            return None
+        d = getattr(t, "_box_drag", None)
+        if d is None:
+            return None
+        t._box_drag = None
+        if t is not self.text:
+            return "break"
+        if d.get("dragging"):
+            try:
+                idx = t.index(f"@{event.x},{event.y}")
+            except tk.TclError:
+                idx = f"{d['al']}.{d['ac']}"
+            line, col = self._mc_parse_idx(idx)
+            self._mc_box_select(t, d["al"], d["ac"], line, col)
+        else:
+            self._mc_on_mouse_add(event)
+        try:
+            t.focus_set()
+        except tk.TclError:
+            pass
+        return "break"
 
     def _mc_expand_folds_for_cursors(self):
         if not getattr(self, "fold_enabled", False):
@@ -17316,16 +16110,20 @@ class Notepad:
         t = getattr(event, "widget", None)
         if t is not None and t is not self.text:
             return None
-        if not self._mc_has_extras(self.text):
+        if not self._mc_has_extras(self.text) and not getattr(self.text, "_box_sel", None):
             return None
         ks = getattr(event, "keysym", "") or ""
         if ks in ("Shift_L", "Shift_R", "Control_L", "Control_R",
                   "Alt_L", "Alt_R", "Caps_Lock", "Num_Lock"):
             return None
+        if not self._mc_has_extras(self.text):
+            if ks == "Escape":
+                return self._mc_escape(event)
+            self.text._box_sel = None
+            return None
         state = int(getattr(event, "state", 0) or 0)
         ctrl = bool(state & 0x0004)
-        alt_mask = 0x20000 if sys.platform.startswith("win") else 0x0008
-        alt = bool(state & alt_mask)
+        alt = bool(state & 0x20000)
         if ks in ("Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next"):
             if ctrl and alt:
                 return "break"
@@ -17350,8 +16148,12 @@ class Notepad:
         return None
 
     def _mc_escape(self, event=None):
-        if self._mc_has_extras(self.text):
-            self._mc_clear(self.text)
+        t = self.text
+        if getattr(t, "_box_sel", None):
+            self._mc_clear_box(t)
+            return "break"
+        if self._mc_has_extras(t):
+            self._mc_clear(t)
             return "break"
         return None
 
@@ -17406,6 +16208,9 @@ class Notepad:
 
     def clear_extra_cursors(self, event=None):
         t = getattr(self, "text", None)
+        if t is not None and getattr(t, "_box_sel", None):
+            self._mc_clear_box(t)
+            return "break"
         if t is not None and self._mc_has_extras(t):
             self._mc_clear(t)
             return "break"
@@ -17874,8 +16679,6 @@ class Notepad:
             "<Control-Shift-f>": self.show_find_in_files,
             "<Control-g>": self.show_goto_line,
             "<Control-a>": self.select_all,
-            "<Control-Shift-P>": self.preview_markdown,
-            "<Control-Shift-p>": self.preview_markdown,
             "<Control-plus>": lambda e: self.zoom(10),
             "<Control-equal>": lambda e: self.zoom(10),
             "<Control-minus>": lambda e: self.zoom(-10),
@@ -17897,12 +16700,12 @@ class Notepad:
             "<Control-Alt-R>": self.show_run_command_dialog,
             "<Control-Shift-B>": self.search_in_bing,
             "<Control-Shift-b>": self.search_in_bing,
-            "<Control-Shift-E>": self.export_html,
-            "<Control-Shift-e>": self.export_html,
             "<Control-Shift-O>": self.show_recent_files,
             "<Control-Shift-o>": self.show_recent_files,
-            "<Control-Shift-R>": self.toggle_macro_record,
-            "<Control-Shift-r>": self.toggle_macro_record,
+            "<Control-Shift-R>": self.show_command_palette,
+            "<Control-Shift-r>": self.show_command_palette,
+            "<Control-Alt-Shift-R>": self.toggle_macro_record,
+            "<Control-Alt-Shift-r>": self.toggle_macro_record,
             "<Control-Shift-M>": self.play_macro,
             "<Control-Shift-m>": self.play_macro,
             "<Control-Alt-s>": self.toggle_split_view,
@@ -19089,7 +17892,6 @@ class Notepad:
     def show_recent_files(self, event=None):
         recent = self._get_recent_files()
         if not recent:
-            ModernMessageBox(self.root, "Recent Files", "No recent files yet.", dark=self.dark_on)
             return "break"
         dlg = RecentFilesDialog(self.root, recent, dark=self.dark_on, on_clear=self._clear_recent_files)
         if dlg.result: self._open_recent_path(dlg.result)
@@ -19290,8 +18092,8 @@ class Notepad:
         return None, None
 
     def _activate_existing_or_open(self, path):
-        if is_binary_file(path):
-            self.open_binary_file(path)
+        pm = getattr(self, "plugin_manager", None)
+        if pm is not None and pm.try_open_file(path):
             return None
         pane, tab = self._find_existing_tab_for_path(path)
         if tab is not None:
@@ -19319,63 +18121,11 @@ class Notepad:
             return "break"
         self._activate_existing_or_open(path)
         return "break"
-    def open_binary_file_dialog(self, event=None):
-        path = filedialog.askopenfilename(
-            parent=self.root, title="Open Binary File", filetypes=BINARY_FILE_TYPES
-        )
-        if path:
-            self.open_binary_file(path)
-        return "break"
-    def open_binary_file(self, path):
-        try:
-            norm = os.path.normcase(os.path.abspath(path))
-        except Exception:
-            norm = path
-        wins = getattr(self, "_binary_windows", None)
-        if wins is None:
-            wins = {}
-            self._binary_windows = wins
-        existing = wins.get(norm)
-        if existing is not None:
-            try:
-                if existing.winfo_exists():
-                    existing.deiconify()
-                    existing.lift()
-                    existing.focus_force()
-                    return existing
-            except tk.TclError:
-                pass
-            wins.pop(norm, None)
-        def on_close(win):
-            for k, v in list(wins.items()):
-                if v is win:
-                    wins.pop(k, None)
-        def on_saved(win, new_path):
-            for k, v in list(wins.items()):
-                if v is win:
-                    wins.pop(k, None)
-            try:
-                wins[os.path.normcase(os.path.abspath(new_path))] = win
-                self._add_recent_file(new_path)
-            except Exception:
-                pass
-        win = BinaryEditorWindow(
-            self.root, path=path, dark=self.dark_on,
-            on_close=on_close, on_saved=on_saved
-        )
-        if win.load_ok:
-            wins[norm] = win
-            try:
-                self._add_recent_file(os.path.abspath(path))
-            except Exception:
-                pass
-        return win
-
     def _open_recent_path(self, path):
-        if is_binary_file(path):
-            self.open_binary_file(path)
+        pm = getattr(self, "plugin_manager", None)
+        if pm is not None and pm.try_open_file(path):
             return
-        pane, tab = self._find_existing_tab_for_path(path)
+        _, tab = self._find_existing_tab_for_path(path)
         if tab is not None:
             self._activate_existing_or_open(path)
             return
@@ -19389,8 +18139,15 @@ class Notepad:
             ModernMessageBox(self.root, "Warning", "Read-only mode, please use Save As or unlock edit.", dark=self.dark_on)
             return False
         if not self.filename: return self.save_as()
-        content = self.text.get("1.0", "end-1c").replace("\r\n", "\n")
+        tab = self._active_tab()
+        live = self.text.get("1.0", "end-1c")
+        content = live.replace("\r\n", "\n")
         if self.line_ending == "CRLF": content = content.replace("\n", "\r\n")
+        if tab is not None:
+            try:
+                self._history_capture_existing_file(self.filename, tab)
+            except Exception:
+                pass
         try:
             with open(self.filename, "w", encoding=self.file_encoding, newline='') as f:
                 f.write(content)
@@ -19401,9 +18158,15 @@ class Notepad:
         try:
             idx_clean = self.notebook.index(self.notebook.select())
             if 0 <= idx_clean < len(self.tabs):
-                self.tabs[idx_clean]["clean_text"] = self.text.get("1.0", "end-1c")
+                self.tabs[idx_clean]["clean_text"] = live
         except Exception:
             pass
+        if tab is not None:
+            try:
+                self._history_snapshot(tab, content=live, label="Saved")
+                self._autosave_remove_entry(tab)
+            except Exception:
+                pass
         self._set_modified(False)
         self._clear_modified_markers()
         self._highlight_code()
@@ -19423,9 +18186,11 @@ class Notepad:
         path = filedialog.asksaveasfilename(title="Save As", defaultextension=default_ext, filetypes=FILE_TYPES, initialfile=initial)
         if not path: return False
         old, old_enc = self.filename, self.file_encoding
+        idx = self.notebook.index(self.notebook.select())
+        tab = self.tabs[idx] if 0 <= idx < len(self.tabs) else None
+        old_key = self._history_key_for_tab(tab) if tab is not None else None
         self.filename = path
         self.file_encoding = target_enc
-        idx = self.notebook.index(self.notebook.select())
         if 0 <= idx < len(self.tabs):
             self.tabs[idx]["filename"] = self.filename
             self.tabs[idx]["line_states"] = []
@@ -19437,6 +18202,11 @@ class Notepad:
             if 0 <= idx < len(self.tabs):
                 self.tabs[idx]["filename"] = old
             return False
+        if tab is not None and not old and old_key:
+            try:
+                self._history_migrate(old_key, self._history_key_for_tab(tab))
+            except Exception:
+                pass
         self._set_read_only(False)
         self._update_title()
         self._add_recent_file(self.filename)
@@ -19451,9 +18221,14 @@ class Notepad:
         if not path or txt is None:
             return False
         try:
-            content = txt.get("1.0", "end-1c").replace("\r\n", "\n")
+            live = txt.get("1.0", "end-1c")
+            content = live.replace("\r\n", "\n")
             if tab.get("line_ending") == "CRLF":
                 content = content.replace("\n", "\r\n")
+            try:
+                self._history_capture_existing_file(path, tab)
+            except Exception:
+                pass
             with open(path, "w", encoding=tab.get("encoding", "utf-8"), newline='') as f:
                 f.write(content)
         except tk.TclError:
@@ -19463,6 +18238,11 @@ class Notepad:
             return False
         self._remember_current_file_signature(path)
         tab["modified"] = False
+        try:
+            self._history_snapshot(tab, content=live, label="Saved")
+            self._autosave_remove_entry(tab)
+        except Exception:
+            pass
         try:
             tab["modified_lines"].clear()
             txt.edit_modified(False)
@@ -19553,12 +18333,9 @@ class Notepad:
                 tab["_loading_async"] = False
 
     def on_close(self, event=None):
-        for win in list(getattr(self, "_binary_windows", {}).values()):
-            try:
-                if win.winfo_exists() and not win.maybe_close():
-                    return
-            except tk.TclError:
-                pass
+        pm = getattr(self, "plugin_manager", None)
+        if pm is not None and pm.run_close_handlers() is False:
+            return
         try:
             active_pane_idx = self._panes.index(self._active_pane)
         except Exception:
@@ -19590,7 +18367,12 @@ class Notepad:
             self._on_tab_changed()
         except Exception:
             pass
+        try:
+            self._history_snapshot_all_before_close()
+        except Exception:
+            pass
         self._app_running = False
+        self._cancel_autosave()
         try:
             self._stop_running_program(silent=True)
         except Exception:
@@ -19600,8 +18382,7 @@ class Notepad:
         except Exception:
             pass
         for cancel_fn in ("_cancel_whitespace_jobs", "_cancel_word_jobs",
-                          "_cancel_function_scan", "_cancel_bracket_match", "_cancel_ac_job",
-                          "_cancel_md_preview_scan"):
+                          "_cancel_function_scan", "_cancel_bracket_match", "_cancel_ac_job"):
             try:
                 getattr(self, cancel_fn)()
             except Exception:
@@ -19614,6 +18395,7 @@ class Notepad:
                 except Exception: pass
                 setattr(self, attr, None)
         self._save_session(orig_active, active_pane_idx)
+        self._clear_autosave_store()
         pm = getattr(self, "plugin_manager", None)
         if pm is not None:
             try:
@@ -20037,168 +18819,6 @@ class Notepad:
         self._update_line_numbers()
         self._update_status()
         self._update_caret_line()
-    def preview_markdown(self, event=None):
-        txt = self.text
-        if txt is None:
-            return "break"
-        self._cancel_md_preview_scan()
-        try:
-            cnt = txt.count("1.0", "end-1c", "chars")
-            if isinstance(cnt, (tuple, list)):
-                total_chars = int(cnt[0]) if cnt else 0
-            else:
-                total_chars = int(cnt or 0)
-        except Exception:
-            total_chars = len(txt.get("1.0", "end-1c"))
-        if total_chars <= 0:
-            return "break"
-        if total_chars > STAGED_HIGHLIGHT_THRESHOLD:
-            self._md_preview_layer_token += 1
-            token = self._md_preview_layer_token
-            job = {
-                "widget": txt,
-                "token": token,
-                "next_idx": "1.0",
-                "chunk_chars": 262144,
-                "parts": [],
-                "after_id": None,
-                "poll_id": None,
-                "cancelled": False,
-            }
-            self._md_preview_job = job
-            self._md_preview_read_step(job, token)
-            return "break"
-        content = txt.get("1.0", "end-1c")
-        if not content.strip(): return "break"
-        try:
-            html_body = self.core.markdown_to_html(content)
-        except Exception as e:
-            ModernMessageBox(self.root, "Preview Error", f"Render failed:\n{e}", dark=self.dark_on)
-            return "break"
-        if html_body is None:
-            ModernMessageBox(self.root, "Preview Error", "Markdown rendering failed.", dark=self.dark_on)
-            return "break"
-        self._launch_markdown_preview(html_body)
-        return "break"
-    def _cancel_md_preview_scan(self):
-        self._md_preview_layer_token = getattr(self, "_md_preview_layer_token", 0) + 1
-        job = getattr(self, "_md_preview_job", None)
-        self._md_preview_job = None
-        if not job:
-            return
-        job["cancelled"] = True
-        for key in ("after_id", "poll_id"):
-            aid = job.get(key)
-            if aid:
-                job[key] = None
-                try:
-                    self.root.after_cancel(aid)
-                except Exception:
-                    pass
-    def _md_preview_read_step(self, job, token):
-        if job.get("cancelled") or self._md_preview_job is not job or self._md_preview_layer_token != token:
-            return
-        job["after_id"] = None
-        if not self._app_running or not self.root.winfo_exists():
-            self._cancel_md_preview_scan()
-            return
-        txt = job["widget"]
-        try:
-            if not txt.winfo_exists():
-                self._cancel_md_preview_scan()
-                return
-        except tk.TclError:
-            self._cancel_md_preview_scan()
-            return
-        req = job["chunk_chars"]
-        start = job["next_idx"]
-        end_raw = f"{start}+{req}c"
-        try:
-            actual_end = txt.index(end_raw)
-            chunk = txt.get(start, end_raw)
-        except tk.TclError:
-            self._cancel_md_preview_scan()
-            return
-        if chunk:
-            job["parts"].append(chunk)
-            job["next_idx"] = actual_end
-        if len(chunk) < req:
-            self._md_preview_finish_read(job, token)
-            return
-        job["after_id"] = self.root.after(1, lambda: self._md_preview_read_step(job, token))
-    def _md_preview_finish_read(self, job, token):
-        if job.get("cancelled") or self._md_preview_job is not job or self._md_preview_layer_token != token:
-            return
-        content = "".join(job.get("parts") or [])
-        job["parts"] = None
-        if not content.strip():
-            self._cancel_md_preview_scan()
-            return
-        q = queue.Queue()
-        job["queue"] = q
-        core = self.core
-        def worker():
-            try:
-                res = core.markdown_to_html(content)
-                q.put((True, res))
-            except Exception as exc:
-                q.put((False, exc))
-        th = threading.Thread(target=worker, daemon=True)
-        job["thread"] = th
-        th.start()
-        self._md_preview_poll_render(job, token)
-    def _md_preview_poll_render(self, job, token):
-        if job.get("cancelled") or self._md_preview_job is not job or self._md_preview_layer_token != token:
-            return
-        job["poll_id"] = None
-        try:
-            ok, payload = job["queue"].get_nowait()
-        except queue.Empty:
-            job["poll_id"] = self.root.after(20, lambda: self._md_preview_poll_render(job, token))
-            return
-        self._md_preview_job = None
-        if not self._app_running or not self.root.winfo_exists():
-            return
-        if not ok:
-            ModernMessageBox(self.root, "Preview Error", f"Render failed:\n{payload}", dark=self.dark_on)
-            return
-        if payload is None:
-            ModernMessageBox(self.root, "Preview Error", "Markdown rendering failed.", dark=self.dark_on)
-            return
-        self._launch_markdown_preview(payload)
-    def _launch_markdown_preview(self, html_body):
-        if self.dark_on:
-            css = "body{background:#1e1e1e;color:#d4d4d4;font-family:Segoe UI,Consolas;padding:24px;}h1,h2,h3,h4{color:#fff;}pre{background:#2d2d2d;padding:12px;border-radius:6px;overflow:auto;}code{background:#2d2d2d;}table{border-collapse:collapse;}th,td{border:1px solid #444;padding:6px 10px;}a{color:#5899e2;}blockquote{border-left:4px solid #555;padding-left:12px;color:#aaa;}img{max-width:100%;}.task-list-item{list-style:none;}"
-        else:
-            css = "body{background:#fff;color:#222;font-family:Segoe UI,Consolas;padding:24px;}h1,h2,h3,h4{color:#000;}pre{background:#f3f3f3;padding:12px;border-radius:6px;overflow:auto;}code{background:#f3f3f3;}table{border-collapse:collapse;}th,td{border:1px solid #ccc;padding:6px 10px;}a{color:#0066cc;}blockquote{border-left:4px solid #ccc;padding-left:12px;color:#666;}img{max-width:100%;}.task-list-item{list-style:none;}"
-        theme = DARK if self.dark_on else LIGHT
-        sb_track = theme.get("bg") or ("#1e1e1e" if self.dark_on else "#ffffff")
-        sb_thumb = theme.get("border") or ("#3c3c3c" if self.dark_on else "#e0e0e0")
-        sb_hover = theme.get("active_bg") or ("#094771" if self.dark_on else "#e5f3ff")
-        sb_css = (
-            f"html{{background:{sb_track};}}"
-            f"::-webkit-scrollbar{{width:14px;height:20px;background:{sb_track};}}"
-            f"::-webkit-scrollbar-track{{background:{sb_track};}}"
-            f"::-webkit-scrollbar-thumb{{background:{sb_thumb};border:3px solid {sb_track};border-radius:0;min-height:24px;min-width:24px;}}"
-            f"::-webkit-scrollbar-thumb:hover,::-webkit-scrollbar-thumb:active{{background:{sb_hover};border:3px solid {sb_track};}}"
-            f"::-webkit-scrollbar-corner{{background:{sb_track};}}"
-            "::-webkit-scrollbar-button{display:none;width:0;height:0;}"
-        )
-        full_html = f"<!DOCTYPE html><html><head><meta charset='utf-8'><style>{css}{sb_css}</style></head><body>{html_body}</body></html>"
-        title_bg = theme.get("titlebar_bg") or theme.get("bg") or ("#1e1e1e" if self.dark_on else "#ffffff")
-        title_fg = theme.get("titlebar_fg") or theme.get("fg") or ("#d4d4d4" if self.dark_on else "#1f2328")
-        payload = {
-            "html": full_html,
-            "dark": bool(self.dark_on),
-            "title_bg": title_bg,
-            "title_fg": title_fg,
-            "page_bg": "#1e1e1e" if self.dark_on else "#ffffff",
-        }
-        pickled_data = pickle.dumps(payload)
-        p = multiprocessing.Process(target=_md_preview_worker, args=(pickled_data,))
-        p.daemon = True
-        p.start()
-        return "break"
     def toggle_wrap(self):
         self.wrap_on = not self.wrap_on
         for tab in self._all_tabs():
@@ -21531,47 +20151,6 @@ class Notepad:
         return None
     def new_app_window(self, event=None):
         if hasattr(self.root.master, "_new_editor"): self.root.master._new_editor()
-    def export_html(self, event=None):
-        content = self.text.get("1.0", "end-1c")
-        if not content.strip():
-            ModernMessageBox(self.root, "Export HTML", "Nothing to export.", dark=self.dark_on)
-            return "break"
-
-        initial = (os.path.splitext(os.path.basename(self.filename))[0] + ".html"
-                   if self.filename else "Untitled.html")
-        path = filedialog.asksaveasfilename(
-            title="Export to HTML", defaultextension=".html",
-            filetypes=[("HTML Files (*.html)", "*.html"), ("All Files (*.*)", "*.*")],
-            initialfile=initial
-        )
-        if not path:
-            return "break"
-        try:
-            c = DARK if self.dark_on else LIGHT
-            forced = self._forced_lexer_name or ""
-            if forced.lower() in ("auto", "auto (by file extension)", "text_only"):
-                forced = ""
-            colors = []
-            for tid in range(27):
-                tag_name = TAG_BY_ID.get(tid)
-                colors.append(c.get(tag_name) if tag_name else None)
-            body = self.core.export_html_body(content, self.filename or "", forced, colors)
-            if not body:
-                raise RuntimeError("Native HTML export failed")
-            full_html = (
-                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-                f"<style>body{{background:{c['bg']};color:{c['fg']};"
-                f"font-family:Consolas,monospace;font-size:{self.font_size}pt;"
-                "padding:16px;white-space:pre-wrap;}</style>"
-                f"</head><body>{body}</body></html>"
-            )
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(full_html)
-        except Exception as e:
-            ModernMessageBox(self.root, "Export Failed", f"Failed to export:\n{e}", dark=self.dark_on)
-            return "break"
-        ModernMessageBox(self.root, "Export HTML", f"Exported to:\n{path}", dark=self.dark_on)
-        return "break"
     def add_line_numbers(self, event=None):
         if self.read_only_mode:
             return "break"
@@ -21661,179 +20240,14 @@ class Notepad:
     def case_lower(self, event=None): return self._transform_case("lower", event)
     def case_capitalize(self, event=None): return self._transform_case("capitalize", event)
     def case_title(self, event=None): return self._transform_case("title", event)
-    def show_file_compare(self, event=None):
-        FileDiffDialog(self.root, core=self.core, dark=self.dark_on)
-        return "break"
-def _md_preview_worker(pickled_html):
-    try:
-        import webview
-        data = pickle.loads(pickled_html)
-        if isinstance(data, dict):
-            html = data.get("html", "")
-            preview_dark = bool(data.get("dark", False))
-            title_bg = data.get("title_bg") or ("#1e1e1e" if preview_dark else "#ffffff")
-            title_fg = data.get("title_fg") or ("#d4d4d4" if preview_dark else "#1f2328")
-            page_bg = data.get("page_bg") or ("#1e1e1e" if preview_dark else "#ffffff")
-        else:
-            html = data or ""
-            preview_dark = False
-            title_bg = "#ffffff"
-            title_fg = "#1f2328"
-            page_bg = "#ffffff"
-        try:
-            webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
-        except Exception:
-            pass
-        try:
-            webview.settings['ALLOW_FILE_URLS'] = True
-        except Exception:
-            pass
-        def open_external(url):
-            if not url:
-                return
-            url = str(url).strip()
-            if not url:
-                return
-            low = url.lower()
-            if low.startswith("//"):
-                url = "https:" + url
-            elif not (low.startswith("http://") or low.startswith("https://") or low.startswith("mailto:")):
-                return
-            if sys.platform.startswith("win"):
-                try:
-                    os.startfile(url)
-                    return
-                except Exception:
-                    pass
-            try:
-                subprocess.Popen(["msedge.exe", url])
-                return
-            except Exception:
-                pass
-            try:
-                import webbrowser
-                webbrowser.open(url)
-            except Exception:
-                pass
-        def open_in_edge(url):
-            open_external(url)
-        inject_js = r"""
-        <script>
-        (function(){
-            function ext(href){
-                if(!href) return;
-                href = String(href).trim();
-                if(!href) return;
-                var low = href.toLowerCase();
-                if(low.charAt(0) === '#' || low.indexOf('javascript:') === 0) return;
-                if(low.indexOf('//') === 0) href = 'https:' + href;
-                low = href.toLowerCase();
-                if(low.indexOf('http://') !== 0 && low.indexOf('https://') !== 0 && low.indexOf('mailto:') !== 0) return;
-                try { pywebview.api.open_external(href); } catch(e) {}
-            }
-            document.addEventListener('click', function(e){
-                var t = e.target;
-                var a = t && t.closest ? t.closest('a') : null;
-                if(!a) return;
-                var href = a.getAttribute('href') || a.href || '';
-                if(!href) return;
-                e.preventDefault();
-                e.stopPropagation();
-                ext(href);
-            }, true);
-            document.addEventListener('auxclick', function(e){
-                var t = e.target;
-                var a = t && t.closest ? t.closest('a') : null;
-                if(!a) return;
-                var href = a.getAttribute('href') || a.href || '';
-                if(!href) return;
-                e.preventDefault();
-                e.stopPropagation();
-                ext(href);
-            }, true);
-            window.open = function(u){ ext(u); return null; };
-        })();
-        </script>
-        """
-        if "</body>" in html:
-            html = html.replace("</body>", inject_js + "\n</body>")
-        else:
-            html = html + inject_js
-        window = webview.create_window("Markdown Preview", html=html, width=900, height=650,
-                                       resizable=True, background_color=page_bg)
-        window.expose(open_external)
-        window.expose(open_in_edge)
-
-        def _preview_hwnd():
-            hwnd = None
-            try:
-                native = getattr(window, "native", None)
-                if native is not None:
-                    handle = getattr(native, "Handle", None)
-                    if handle is not None:
-                        try:
-                            hwnd = int(handle.ToInt64())
-                        except Exception:
-                            hwnd = int(handle)
-            except Exception:
-                hwnd = None
-            if not hwnd:
-                hwnd = _find_window_by_pid_title(os.getpid(), "Markdown Preview")
-            return hwnd
-        def _pre_show_titlebar():
-            try:
-                hwnd = _preview_hwnd()
-                if hwnd:
-                    apply_hwnd_titlebar_theme(hwnd, preview_dark, title_bg, title_fg)
-            except Exception:
-                pass
-        try:
-            window.events.before_show += _pre_show_titlebar
-        except Exception:
-            pass
-
-        def _apply_preview_titlebar_theme():
-            try:
-                import ctypes
-                from ctypes import wintypes
-                user32 = ctypes.windll.user32
-                user32.IsWindowVisible.argtypes = [wintypes.HWND]
-                def _is_visible(h):
-                    try:
-                        return bool(user32.IsWindowVisible(wintypes.HWND(int(h))))
-                    except Exception:
-                        return True
-            except Exception:
-                def _is_visible(h):
-                    return True
-            hwnd = None
-            deadline = time.time() + 20.0
-            while time.time() < deadline:
-                cand = _preview_hwnd()
-                if cand and _is_visible(cand):
-                    hwnd = cand
-                    apply_hwnd_titlebar_theme(hwnd, preview_dark, title_bg, title_fg)
-                    break
-                time.sleep(0.1)
-            if hwnd:
-                for delay in (0.2, 0.4, 0.8, 1.2):
-                    time.sleep(delay)
-                    cur = _preview_hwnd() or hwnd
-                    apply_hwnd_titlebar_theme(cur, preview_dark, title_bg, title_fg)
-
-        webview.start(_apply_preview_titlebar_theme)
-    except Exception:
-        pass
 def _load_file_async(app, path):
     app._activate_existing_or_open(path)
 def main():
     try:
-        from ctypes import windll
-        windll.shcore.SetProcessDpiAwareness(1)
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
 
-    import tkinter as tk
     try:
         get_core()
     except Exception as e:
@@ -21859,9 +20273,20 @@ def main():
             except Exception:
                 pass
     def on_close_win(win, app):
+        pm = getattr(app, "plugin_manager", None)
+        if pm is not None and pm.run_close_handlers() is False:
+            return
         if not app._confirm_discard():
             return
+        try:
+            app._history_snapshot_all_before_close()
+        except Exception:
+            pass
         app._app_running = False
+        try:
+            app._cancel_autosave()
+        except Exception:
+            pass
         try:
             app._cancel_pending_loads()
         except Exception:
@@ -21877,6 +20302,11 @@ def main():
                 setattr(app, attr, None)
         app._clear_search_hit()
         app._save_session()
+        if len(window_list) <= 1:
+            try:
+                app._clear_autosave_store()
+            except Exception:
+                pass
         pm = getattr(app, "plugin_manager", None)
         if pm is not None:
             try:
@@ -21908,5 +20338,9 @@ def main():
     create(argfile)
     dummy_root.mainloop()
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
-    main()
+    if len(sys.argv) >= 3 and sys.argv[1] == "--plugin-worker":
+        script = sys.argv[2]
+        sys.argv = [script] + sys.argv[3:]
+        runpy.run_path(script, run_name="__main__")
+    else:
+        main()
