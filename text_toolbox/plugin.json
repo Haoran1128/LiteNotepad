@@ -1,0 +1,8 @@
+{
+  "id": "text_toolbox",
+  "name": "Text Toolbox",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "main.py",
+  "description": "Formatting, line cleanup, case conversion, encoding, hashing and text statistics for the current document or selection"
+}

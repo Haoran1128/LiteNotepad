@@ -1,0 +1,8 @@
+{
+  "id": "cpp_build",
+  "name": "C++ Build",
+  "version": "1.2.1",
+  "api_version": 1,
+  "entry": "main.py",
+  "description": "C/C++ compiler selection, build settings, compilation, diagnostics and Build & Run workflow for g++ and MSVC"
+}

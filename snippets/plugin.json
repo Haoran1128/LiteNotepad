@@ -1,0 +1,8 @@
+{
+  "id": "snippets",
+  "name": "Code Snippets",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "main.py",
+  "description": "Reusable code snippets with placeholders, language filters and quick insertion"
+}

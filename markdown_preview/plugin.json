@@ -1,0 +1,8 @@
+{
+  "id": "markdown_preview",
+  "name": "Markdown Preview",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "main.py",
+  "description": "Live Markdown preview window backed by its own markdown_core.dll"
+}

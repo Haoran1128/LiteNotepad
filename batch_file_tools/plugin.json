@@ -1,0 +1,8 @@
+{
+  "id": "batch_file_tools",
+  "name": "Batch File Tools",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "main.py",
+  "description": "Batch find and replace, line ending conversion, encoding conversion and trailing whitespace cleanup"
+}

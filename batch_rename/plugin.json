@@ -1,0 +1,8 @@
+{
+  "id": "batch_rename",
+  "name": "Batch Rename",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "main.py",
+  "description": "Rule-based batch file renaming with regex, prefix/suffix, numbering and preview"
+}
