@@ -10,14 +10,10 @@
 #include <map>
 #include <unordered_set>
 
-#ifdef _WIN32
-#  ifndef _WIN32_WINNT
-#    define _WIN32_WINNT 0x0602
-#  endif
-#  define EXPORT extern "C" __declspec(dllexport)
-#else
-#  define EXPORT extern "C" __attribute__((visibility("default")))
+#ifndef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0602
 #endif
+#define EXPORT extern "C" __declspec(dllexport)
 
 static char* dup_string(const std::string& s, int* out_len) {
     char* r = (char*)malloc(s.size() + 1);

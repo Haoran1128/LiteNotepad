@@ -10,14 +10,10 @@
 #include <unordered_map>
 #include <utility>
 
-#ifdef _WIN32
-#  ifndef _WIN32_WINNT
-#    define _WIN32_WINNT 0x0602
-#  endif
-#  define EXPORT extern "C" __declspec(dllexport)
-#else
-#  define EXPORT extern "C" __attribute__((visibility("default")))
+#ifndef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0602
 #endif
+#define EXPORT extern "C" __declspec(dllexport)
 
 static char* dup_string(const std::string& s, int* out_len) {
     char* r = (char*)malloc(s.size() + 1);
@@ -311,21 +307,6 @@ static std::vector<NpDiffEntry> np_build_diff_entries(const std::string& text1, 
         out.push_back(std::move(e));
     }
     return out;
-}
-
-EXPORT char* np_diff_text(const char* text1, const char* text2, int* out_len) {
-    if (out_len) *out_len = 0;
-    if (!text1 || !text2) return nullptr;
-    std::vector<NpDiffEntry> entries = np_build_diff_entries(text1, text2);
-    std::string out;
-    out.reserve(strlen(text1) + strlen(text2) + entries.size() * 2 + 1024);
-    for (const auto& e : entries) {
-        out += e.op;
-        out += ' ';
-        out += e.line;
-        out += '\n';
-    }
-    return dup_string(out, out_len);
 }
 
 EXPORT char* np_diff_view(const char* text1, const char* text2, int* out_len) {

@@ -1,22 +1,19 @@
 import tkinter as tk
 from tkinter import filedialog, font as tkfont
 from .diff_core import get_diff_core
-from .ui import ModernScrollbar, Splitter, create_flat_button
+from .ui import BaseDialog, ModernScrollbar, Splitter, create_flat_button
 
 _api = None
 _dialogs = []
 
 
-class FileDiffDialog(tk.Toplevel):
+class FileDiffDialog(BaseDialog):
     def __init__(self, parent, api, dark=False):
-        super().__init__(parent)
-        self._api = api
+        super().__init__(parent, "File Compare (Diff)", api, dark=dark,
+                         modal=False, resizable=True, grab=False,
+                         transient=False)
         self.core = get_diff_core()
-        self.title("File Compare (Diff)")
-        self.geometry("1100x650")
-        self.dark = dark
-        c = self._api.get_theme_colors(dark)
-        self.configure(bg=c["bg"])
+        c = self.c
         self.file1_lines = []
         self.file2_lines = []
         self.map_a = []
@@ -105,12 +102,7 @@ class FileDiffDialog(tk.Toplevel):
 
         self.body.bind("<Configure>", self._layout_panes)
         self.after(30, self._layout_panes)
-
-        self.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{max(x,0)}+{max(y,0)}")
-        self._api.set_window_title_theme(self, dark)
+        self._show(width=1100, height=650, modal=False, grab=False)
 
     def _layout_panes(self, event=None):
         try:
@@ -357,7 +349,7 @@ def activate(api):
     global _api
     _api = api
     get_diff_core()
-    api.register_menu_item("diff_compare", "Compare Two Files...", show_compare, menu="Tools")
+    api.register_menu_item("diff_compare", "Compare Two Files...", show_compare, menu="Plugins")
     api.register_close_handler(_on_close)
 
 

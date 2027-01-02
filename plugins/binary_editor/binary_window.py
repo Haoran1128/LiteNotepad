@@ -1,15 +1,22 @@
-import bisect
 import codecs
 import datetime
 import hashlib
 import math
 import os
-import struct
+import sys
 import tkinter as tk
 from tkinter import filedialog, font as tkfont
 import zlib
 from .binary_core import get_binary_core
-from .ui import ModernScrollbar, Splitter, create_flat_button
+from .ui import BaseDialog, ModernScrollbar, Splitter, create_entry, create_flat_button
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_VENDOR = os.path.join(_HERE, "vendor")
+_VENDOR_ZIP = os.path.join(_VENDOR, "vendor.zip")
+if os.path.isfile(_VENDOR_ZIP) and _VENDOR_ZIP not in sys.path:
+    sys.path.insert(0, _VENDOR_ZIP)
+import bisect
+import struct
 
 BINARY_EXTS = {
     ".bin", ".dat", ".exe", ".dll", ".sys", ".obj", ".o", ".lib", ".a", ".so", ".dylib",
@@ -348,12 +355,9 @@ class BinaryEditorWindow(tk.Toplevel):
         )
         self.offset_label.pack(side="left", padx=(0, 4))
         self.offset_var = tk.StringVar(value="00000000")
-        self.offset_entry = tk.Entry(
-            self.navbar, textvariable=self.offset_var, width=12,
-            bg=c["entry_bg"], fg=c["fg"], insertbackground=c["insert"],
-            relief="flat", highlightthickness=1,
-            highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
-            font=("Consolas", 10),
+        self.offset_entry = create_entry(
+            self.navbar, textvariable=self.offset_var, c=c, width=12,
+            font=("Consolas", 10), insertbackground=c.get("insert", c["fg"]),
         )
         self.offset_entry.pack(side="left", padx=2)
         self.offset_entry.bind("<Return>", self._event_goto_offset)
@@ -367,12 +371,9 @@ class BinaryEditorWindow(tk.Toplevel):
         )
         self.find_label.pack(side="left", padx=(0, 4))
         self.find_var = tk.StringVar(value="")
-        self.find_entry = tk.Entry(
-            self.findbar, textvariable=self.find_var, width=26,
-            bg=c["entry_bg"], fg=c["fg"], insertbackground=c["insert"],
-            relief="flat", highlightthickness=1,
-            highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
-            font=("Consolas", 10),
+        self.find_entry = create_entry(
+            self.findbar, textvariable=self.find_var, c=c, width=26,
+            font=("Consolas", 10), insertbackground=c.get("insert", c["fg"]),
         )
         self.find_entry.pack(side="left", padx=2)
         self.find_entry.bind("<Return>", self._event_find_next)
@@ -387,12 +388,9 @@ class BinaryEditorWindow(tk.Toplevel):
         )
         self.replace_label.pack(side="left", padx=(10, 4))
         self.replace_var = tk.StringVar(value="")
-        self.replace_entry = tk.Entry(
-            self.findbar, textvariable=self.replace_var, width=22,
-            bg=c["entry_bg"], fg=c["fg"], insertbackground=c["insert"],
-            relief="flat", highlightthickness=1,
-            highlightbackground=c["entry_border"], highlightcolor=c["active_bg"],
-            font=("Consolas", 10),
+        self.replace_entry = create_entry(
+            self.findbar, textvariable=self.replace_var, c=c, width=22,
+            font=("Consolas", 10), insertbackground=c.get("insert", c["fg"]),
         )
         self.replace_entry.pack(side="left", padx=2)
         self.replace_entry.bind("<Return>", self._event_replace_all)
@@ -1442,26 +1440,11 @@ class BinaryEditorWindow(tk.Toplevel):
         ]
 
     def show_file_info(self):
-        c = self._theme_colors()
         rows = self._collect_file_info()
         name = os.path.basename(self.path) if self.path else "Untitled.bin"
-        dlg = tk.Toplevel(self)
-        dlg.title(f"File Info - {name}")
-        dlg.transient(self)
-        dlg.configure(bg=c["bg"])
-        dlg.resizable(True, True)
-        dlg.minsize(540, 420)
-        try:
-            self._api.set_window_title_theme(dlg, self.dark)
-        except Exception:
-            pass
-        w, h = 680, 580
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
-        y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2)
-        x = max(0, min(x, sw - w - 20))
-        y = max(0, min(y, sh - h - 60))
-        dlg.geometry(f"{w}x{h}+{x}+{y}")
+        dlg = BaseDialog(self, f"File Info - {name}", self._api, dark=self.dark,
+                         modal=True, resizable=True, grab=True)
+        c = dlg._get_cur_color()
         header = tk.Label(
             dlg, text="File Information", bg=c["bg"], fg=c["fg"],
             font=("Segoe UI", 11, "bold"), anchor="w"
@@ -1486,26 +1469,19 @@ class BinaryEditorWindow(tk.Toplevel):
         content = "\n".join(lines) + "\n"
         txt.insert("1.0", content)
         txt.configure(state="disabled")
-        buttons = tk.Frame(dlg, bg=c["bg"])
-        buttons.pack(fill="x", padx=16, pady=(0, 12))
-        flat_buttons = []
-        def make_btn(parent, text, command):
-            btn, apply_style = create_flat_button(
-                parent, text, command, self._theme_colors
-            )
-            flat_buttons.append(apply_style)
-            return btn
         def copy_info():
             try:
                 dlg.clipboard_clear()
                 dlg.clipboard_append(content)
             except tk.TclError:
                 pass
-        copy_btn = make_btn(buttons, "Copy Info", copy_info)
-        copy_btn.pack(side="left")
-        close_btn = make_btn(buttons, "Close", dlg.destroy)
-        close_btn.pack(side="right")
+        dlg._build_button_bar(
+            [("Copy Info", copy_info), ("Close", dlg.destroy)],
+            pady=(0, 12), padx=16,
+        )
         dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg._show(width=680, height=580, min_width=540, min_height=420,
+                  modal=True, grab=True)
         return dlg
 
     def load_path(self, path):

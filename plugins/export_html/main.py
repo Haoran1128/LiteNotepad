@@ -94,7 +94,7 @@ def activate(api):
     _api = api
     api.register_menu_item(
         "export_html", "Export HTML...", export_html,
-        shortcut="Ctrl+Shift+E", menu="File"
+        shortcut="Ctrl+Shift+E", menu="Plugins"
     )
 
 

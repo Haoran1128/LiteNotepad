@@ -1,8 +1,0 @@
-{
-  "id": "binary_editor",
-  "name": "Binary Editor",
-  "version": "1.0.0",
-  "api_version": 1,
-  "entry": "main.py",
-  "description": "Hex/ASCII binary editor with inspector, find/replace and undo, backed by its own binary_core.dll"
-}

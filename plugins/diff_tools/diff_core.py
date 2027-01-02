@@ -6,10 +6,6 @@ import os
 class DiffCore:
     def __init__(self, dll_path):
         self.lib = ctypes.CDLL(dll_path)
-        self.lib.np_diff_text.restype = ctypes.POINTER(ctypes.c_char)
-        self.lib.np_diff_text.argtypes = [
-            ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)
-        ]
         self.lib.np_diff_view.restype = ctypes.POINTER(ctypes.c_char)
         self.lib.np_diff_view.argtypes = [
             ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)

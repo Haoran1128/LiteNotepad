@@ -1,10 +1,19 @@
 import json
 import os
 import queue
-import tempfile
+import sys
 import threading
 import tkinter as tk
 from .markdown_core import get_markdown_core
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_VENDOR = os.path.join(_HERE, "vendor")
+_VENDOR_ZIP = os.path.join(_VENDOR, "lib.zip")
+if _VENDOR not in sys.path:
+    sys.path.insert(0, _VENDOR)
+if os.path.isfile(_VENDOR_ZIP) and _VENDOR_ZIP not in sys.path:
+    sys.path.insert(0, _VENDOR_ZIP)
+import tempfile
 
 STAGED_HIGHLIGHT_THRESHOLD = 128 * 1024
 _api = None
@@ -251,7 +260,7 @@ def activate(api):
     _controller = PreviewController(api)
     api.register_menu_item(
         "markdown_preview", "Preview Markdown", preview_markdown,
-        shortcut="Ctrl+Shift+P", menu="View"
+        shortcut="Ctrl+Shift+P", menu="Plugins"
     )
     api.register_close_handler(_on_close)
 
@@ -261,3 +270,7 @@ def deactivate(api):
     _on_close()
     _controller = None
     _api = None
+    if _VENDOR in sys.path:
+        sys.path.remove(_VENDOR)
+    if _VENDOR_ZIP in sys.path:
+        sys.path.remove(_VENDOR_ZIP)

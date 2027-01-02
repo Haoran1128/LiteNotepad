@@ -116,7 +116,7 @@ def activate(api):
     _api = api
     get_binary_core()
     api.register_menu_item(
-        "binary_open", "Open Binary File...", open_dialog, menu="File"
+        "binary_open", "Open Binary File...", open_dialog, menu="Plugins"
     )
     api.register_file_opener(_try_open)
     api.register_theme_listener(_on_theme)

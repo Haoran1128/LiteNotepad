@@ -13,14 +13,10 @@
 #include <unordered_set>
 #include <mutex>
 
-#ifdef _WIN32
-#  ifndef _WIN32_WINNT
-#    define _WIN32_WINNT 0x0602
-#  endif
-#  define EXPORT extern "C" __declspec(dllexport)
-#else
-#  define EXPORT extern "C" __attribute__((visibility("default")))
+#ifndef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0602
 #endif
+#define EXPORT extern "C" __declspec(dllexport)
 
 static char* dup_string(const std::string& s, int* out_len) {
     char* r = (char*)malloc(s.size() + 1);
@@ -77,13 +73,9 @@ static std::unordered_set<void*> g_np_bin_live_handles;
 static bool np_bin_read_file(const char* path, std::vector<unsigned char>& out) {
     if (!path) return false;
     std::ifstream file;
-#ifdef _WIN32
     try {
         file.open(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     } catch (...) { return false; }
-#else
-    file.open(path, std::ios::binary | std::ios::ate);
-#endif
     if (!file) return false;
     std::streamoff size = file.tellg();
     if (size < 0) return false;
@@ -100,13 +92,9 @@ static bool np_bin_read_file(const char* path, std::vector<unsigned char>& out) 
 static bool np_bin_write_file(const char* path, const std::vector<unsigned char>& data) {
     if (!path) return false;
     std::ofstream file;
-#ifdef _WIN32
     try {
         file.open(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
     } catch (...) { return false; }
-#else
-    file.open(path, std::ios::binary | std::ios::trunc);
-#endif
     if (!file) return false;
     if (!data.empty()) file.write((const char*)data.data(), (std::streamsize)data.size());
     return file.good();
@@ -217,10 +205,6 @@ EXPORT char* np_bin_get_data(void* handle, int* out_len) {
         return nullptr;
     }
     return dup_string(s, out_len);
-}
-
-EXPORT int np_bin_set_byte(void* handle, int64_t offset, int value) {
-    return np_bin_set_byte_impl((NpBinaryBuffer*)handle, offset, value, false) ? 1 : 0;
 }
 
 EXPORT void np_bin_set_cursor(void* handle, int64_t offset, int nibble, int col) {
@@ -635,13 +619,9 @@ EXPORT int np_bin_replace_all(void* handle, const char* query, int query_len,
 EXPORT int np_is_binary_file(const char* path) {
     if (!path) return 0;
     std::ifstream file;
-#ifdef _WIN32
     try {
         file.open(std::filesystem::u8path(path), std::ios::binary);
     } catch (...) { return 0; }
-#else
-    file.open(path, std::ios::binary);
-#endif
     if (!file) return 0;
     char buf[8192];
     file.read(buf, sizeof(buf));

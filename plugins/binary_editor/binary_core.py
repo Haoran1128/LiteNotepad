@@ -34,8 +34,6 @@ class BinaryCore:
         lib.np_bin_get_byte.argtypes = [ctypes.c_void_p, I64]
         lib.np_bin_get_data.restype = P(ctypes.c_char)
         lib.np_bin_get_data.argtypes = [ctypes.c_void_p, P(I)]
-        lib.np_bin_set_byte.restype = I
-        lib.np_bin_set_byte.argtypes = [ctypes.c_void_p, I64, I]
         lib.np_bin_set_cursor.restype = None
         lib.np_bin_set_cursor.argtypes = [ctypes.c_void_p, I64, I, I]
         lib.np_bin_get_state.restype = None
@@ -153,11 +151,6 @@ class BinaryCore:
             return ctypes.string_at(ptr, n.value)
         finally:
             self.lib.np_free(ptr)
-
-    def binary_set_byte(self, handle, offset, value):
-        if not handle:
-            return False
-        return bool(self.lib.np_bin_set_byte(handle, int(offset), int(value)))
 
     def binary_set_cursor(self, handle, offset, nibble=0, col=0):
         if not handle:
