@@ -3,8 +3,20 @@ setlocal
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "TOOLS=%ROOT%\tools\compress"
-set "PY=C:\Users\%USERNAME%\AppData\Local\Programs\Python\Python313\python.exe"
+set "PY="
+if defined LITENOTEPAD_PYTHON if exist "%LITENOTEPAD_PYTHON%" set "PY=%LITENOTEPAD_PYTHON%"
+if not defined PY if exist "%ROOT%\.venv\Scripts\python.exe" set "PY=%ROOT%\.venv\Scripts\python.exe"
+if not defined PY if exist "%ROOT%\venv\Scripts\python.exe" set "PY=%ROOT%\venv\Scripts\python.exe"
+if not defined PY if exist "%ROOT%\env\Scripts\python.exe" set "PY=%ROOT%\env\Scripts\python.exe"
+if not defined PY set "PY=C:\Users\%USERNAME%\AppData\Local\Programs\Python\Python313\python.exe"
 if not exist "%PY%" set "PY=python"
+echo [compress] Python: %PY%
+"%PY%" -c "import PyInstaller" >nul 2>nul
+if errorlevel 1 (
+  echo [compress] PyInstaller was not found for "%PY%".
+  echo [compress] Install it with: "%PY%" -m pip install pyinstaller
+  exit /b 1
+)
 
 set "SEVENZ="
 if exist "%ProgramFiles%\7-Zip\7z.exe" set "SEVENZ=%ProgramFiles%\7-Zip\7z.exe"
@@ -43,27 +55,20 @@ if not exist "%APP%\Notepad.exe" (
   echo [compress] PyInstaller output was not found.
   goto :fail
 )
-for %%R in (win-arm64 win-x64 win-x86) do (
-  if not exist "%APP%\_internal\webview\lib\runtimes\%%R\native" (
-    echo [compress] Missing webview runtime directory: %%R
-    goto :fail
-  )
-)
-
 del /q "%APP%\_internal\ucrtbase.dll" 2>nul
-del /q "%APP%\_internal\pythonnet\runtime\Python.Runtime.xml" 2>nul
-del /q "%APP%\_internal\webview\lib\pywebview-android.jar" 2>nul
-del /q "%APP%\_internal\webview\lib\WebBrowserInterop.x86.dll" 2>nul
 if exist "%APP%\plugins" rmdir /s /q "%APP%\plugins"
 for /d /r "%APP%" %%D in (__pycache__) do @if exist "%%D" rmdir /s /q "%%D"
 
 if exist "%ROOT%\plugins" (
+  if exist "%ROOT%\dist\plugins" rmdir /s /q "%ROOT%\dist\plugins"
   if not exist "%ROOT%\dist\plugins" mkdir "%ROOT%\dist\plugins"
   xcopy "%ROOT%\plugins" "%ROOT%\dist\plugins" /E /I /Y >nul
   if errorlevel 1 (
     echo [compress] Failed to copy plugins to dist.
     goto :fail
   )
+  for /d /r "%ROOT%\dist\plugins" %%D in (__pycache__) do @if exist "%%D" rmdir /s /q "%%D"
+  del /s /q "%ROOT%\dist\plugins\*.cpp" >nul 2>nul
 )
 
 echo [compress] Packing payload...

@@ -1,0 +1,2072 @@
+{
+  "cpp.xml": [
+    "C++",
+    false,
+    [
+      [
+        "printf",
+        "int",
+        "Formatted output to stdout",
+        [
+          [
+            "const char *format",
+            "..."
+          ]
+        ]
+      ],
+      [
+        "fprintf",
+        "int",
+        "Formatted output to stream",
+        [
+          [
+            "FILE *stream",
+            "const char *format",
+            "..."
+          ]
+        ]
+      ],
+      [
+        "sprintf",
+        "int",
+        "Formatted output to buffer",
+        [
+          [
+            "char *buffer",
+            "const char *format",
+            "..."
+          ]
+        ]
+      ],
+      [
+        "snprintf",
+        "int",
+        "Bounded formatted output to buffer",
+        [
+          [
+            "char *buffer",
+            "size_t size",
+            "const char *format",
+            "..."
+          ]
+        ]
+      ],
+      [
+        "scanf",
+        "int",
+        "Read formatted input",
+        [
+          [
+            "const char *format",
+            "..."
+          ]
+        ]
+      ],
+      [
+        "sscanf",
+        "int",
+        "Read formatted input from string",
+        [
+          [
+            "const char *buffer",
+            "const char *format",
+            "..."
+          ]
+        ]
+      ],
+      [
+        "malloc",
+        "void *",
+        "Allocate memory",
+        [
+          [
+            "size_t size"
+          ]
+        ]
+      ],
+      [
+        "calloc",
+        "void *",
+        "Allocate zeroed memory",
+        [
+          [
+            "size_t count",
+            "size_t size"
+          ]
+        ]
+      ],
+      [
+        "realloc",
+        "void *",
+        "Resize allocated memory",
+        [
+          [
+            "void *ptr",
+            "size_t new_size"
+          ]
+        ]
+      ],
+      [
+        "free",
+        "void",
+        "Free allocated memory",
+        [
+          [
+            "void *ptr"
+          ]
+        ]
+      ],
+      [
+        "strlen",
+        "size_t",
+        "Length of a C string",
+        [
+          [
+            "const char *str"
+          ]
+        ]
+      ],
+      [
+        "strcpy",
+        "char *",
+        "Copy a C string",
+        [
+          [
+            "char *dest",
+            "const char *src"
+          ]
+        ]
+      ],
+      [
+        "strncpy",
+        "char *",
+        "Copy bounded C string",
+        [
+          [
+            "char *dest",
+            "const char *src",
+            "size_t count"
+          ]
+        ]
+      ],
+      [
+        "strcmp",
+        "int",
+        "Compare two C strings",
+        [
+          [
+            "const char *lhs",
+            "const char *rhs"
+          ]
+        ]
+      ],
+      [
+        "strncmp",
+        "int",
+        "Compare bounded C strings",
+        [
+          [
+            "const char *lhs",
+            "const char *rhs",
+            "size_t count"
+          ]
+        ]
+      ],
+      [
+        "strcat",
+        "char *",
+        "Concatenate C strings",
+        [
+          [
+            "char *dest",
+            "const char *src"
+          ]
+        ]
+      ],
+      [
+        "strstr",
+        "char *",
+        "Find substring",
+        [
+          [
+            "const char *str",
+            "const char *substr"
+          ]
+        ]
+      ],
+      [
+        "memcpy",
+        "void *",
+        "Copy memory",
+        [
+          [
+            "void *dest",
+            "const void *src",
+            "size_t count"
+          ]
+        ]
+      ],
+      [
+        "memset",
+        "void *",
+        "Fill memory",
+        [
+          [
+            "void *dest",
+            "int value",
+            "size_t count"
+          ]
+        ]
+      ],
+      [
+        "memcmp",
+        "int",
+        "Compare memory",
+        [
+          [
+            "const void *lhs",
+            "const void *rhs",
+            "size_t count"
+          ]
+        ]
+      ],
+      [
+        "fopen",
+        "FILE *",
+        "Open a file",
+        [
+          [
+            "const char *filename",
+            "const char *mode"
+          ]
+        ]
+      ],
+      [
+        "fclose",
+        "int",
+        "Close a file",
+        [
+          [
+            "FILE *stream"
+          ]
+        ]
+      ],
+      [
+        "fgets",
+        "char *",
+        "Read a line from stream",
+        [
+          [
+            "char *str",
+            "int count",
+            "FILE *stream"
+          ]
+        ]
+      ],
+      [
+        "fputs",
+        "int",
+        "Write a string to stream",
+        [
+          [
+            "const char *str",
+            "FILE *stream"
+          ]
+        ]
+      ],
+      [
+        "fread",
+        "size_t",
+        "Read binary data",
+        [
+          [
+            "void *buffer",
+            "size_t size",
+            "size_t count",
+            "FILE *stream"
+          ]
+        ]
+      ],
+      [
+        "fwrite",
+        "size_t",
+        "Write binary data",
+        [
+          [
+            "const void *buffer",
+            "size_t size",
+            "size_t count",
+            "FILE *stream"
+          ]
+        ]
+      ],
+      [
+        "fflush",
+        "int",
+        "Flush stream buffer",
+        [
+          [
+            "FILE *stream"
+          ]
+        ]
+      ],
+      [
+        "std::sort",
+        "void",
+        "Sort a range",
+        [
+          [
+            "RandomIt first",
+            "RandomIt last"
+          ],
+          [
+            "RandomIt first",
+            "RandomIt last",
+            "Compare comp"
+          ]
+        ]
+      ],
+      [
+        "std::find",
+        "InputIt",
+        "Find value in range",
+        [
+          [
+            "InputIt first",
+            "InputIt last",
+            "const T &value"
+          ]
+        ]
+      ],
+      [
+        "std::max",
+        "const T &",
+        "Larger value",
+        [
+          [
+            "const T &a",
+            "const T &b"
+          ]
+        ]
+      ],
+      [
+        "std::min",
+        "const T &",
+        "Smaller value",
+        [
+          [
+            "const T &a",
+            "const T &b"
+          ]
+        ]
+      ],
+      [
+        "std::getline",
+        "std::istream &",
+        "Read a line into string",
+        [
+          [
+            "std::istream &is",
+            "std::string &str",
+            "char delim"
+          ]
+        ]
+      ],
+      [
+        "std::move",
+        "T &&",
+        "Cast to rvalue",
+        [
+          [
+            "T &&arg"
+          ]
+        ]
+      ],
+      [
+        "std::cout",
+        null,
+        "",
+        []
+      ],
+      [
+        "std::string",
+        null,
+        "",
+        []
+      ],
+      [
+        "std::vector",
+        null,
+        "",
+        []
+      ]
+    ]
+  ],
+  "python.xml": [
+    "Python",
+    false,
+    [
+      [
+        "print",
+        "",
+        "Print objects to stdout",
+        [
+          [
+            "*objects",
+            "sep=' '",
+            "end='\\n'",
+            "file=None",
+            "flush=False"
+          ]
+        ]
+      ],
+      [
+        "len",
+        "int",
+        "Return the number of items",
+        [
+          [
+            "obj"
+          ]
+        ]
+      ],
+      [
+        "range",
+        "range",
+        "Immutable sequence of numbers",
+        [
+          [
+            "stop"
+          ],
+          [
+            "start",
+            "stop"
+          ],
+          [
+            "start",
+            "stop",
+            "step"
+          ]
+        ]
+      ],
+      [
+        "open",
+        "TextIOWrapper",
+        "Open a file",
+        [
+          [
+            "file",
+            "mode='r'",
+            "encoding=None"
+          ]
+        ]
+      ],
+      [
+        "input",
+        "str",
+        "Read a line from stdin",
+        [
+          [
+            "prompt=''"
+          ]
+        ]
+      ],
+      [
+        "int",
+        "int",
+        "Convert to integer",
+        [
+          [
+            "x=0"
+          ],
+          [
+            "x",
+            "base=10"
+          ]
+        ]
+      ],
+      [
+        "str",
+        "str",
+        "Convert to string",
+        [
+          [
+            "object=''"
+          ]
+        ]
+      ],
+      [
+        "float",
+        "float",
+        "Convert to float",
+        [
+          [
+            "x=0.0"
+          ]
+        ]
+      ],
+      [
+        "list",
+        "list",
+        "Create a list",
+        [
+          [
+            "iterable=()"
+          ]
+        ]
+      ],
+      [
+        "dict",
+        "dict",
+        "Create a dictionary",
+        [
+          [
+            "**kwargs"
+          ]
+        ]
+      ],
+      [
+        "set",
+        "set",
+        "Create a set",
+        [
+          [
+            "iterable=()"
+          ]
+        ]
+      ],
+      [
+        "tuple",
+        "tuple",
+        "Create a tuple",
+        [
+          [
+            "iterable=()"
+          ]
+        ]
+      ],
+      [
+        "sorted",
+        "list",
+        "Return a new sorted list",
+        [
+          [
+            "iterable",
+            "key=None",
+            "reverse=False"
+          ]
+        ]
+      ],
+      [
+        "reversed",
+        "iterator",
+        "Reverse an iterator",
+        [
+          [
+            "seq"
+          ]
+        ]
+      ],
+      [
+        "sum",
+        "number",
+        "Sum items",
+        [
+          [
+            "iterable",
+            "start=0"
+          ]
+        ]
+      ],
+      [
+        "min",
+        "object",
+        "Smallest item",
+        [
+          [
+            "iterable"
+          ],
+          [
+            "arg1",
+            "arg2",
+            "*args"
+          ]
+        ]
+      ],
+      [
+        "max",
+        "object",
+        "Largest item",
+        [
+          [
+            "iterable"
+          ],
+          [
+            "arg1",
+            "arg2",
+            "*args"
+          ]
+        ]
+      ],
+      [
+        "enumerate",
+        "enumerate",
+        "Yield index-value pairs",
+        [
+          [
+            "iterable",
+            "start=0"
+          ]
+        ]
+      ],
+      [
+        "zip",
+        "zip",
+        "Zip iterables",
+        [
+          [
+            "*iterables",
+            "strict=False"
+          ]
+        ]
+      ],
+      [
+        "map",
+        "map",
+        "Apply function to items",
+        [
+          [
+            "function",
+            "iterable",
+            "*iterables"
+          ]
+        ]
+      ],
+      [
+        "filter",
+        "filter",
+        "Filter items by predicate",
+        [
+          [
+            "function",
+            "iterable"
+          ]
+        ]
+      ],
+      [
+        "isinstance",
+        "bool",
+        "Check object type",
+        [
+          [
+            "obj",
+            "classinfo"
+          ]
+        ]
+      ],
+      [
+        "abs",
+        "number",
+        "Absolute value",
+        [
+          [
+            "x"
+          ]
+        ]
+      ],
+      [
+        "round",
+        "number",
+        "Round a number",
+        [
+          [
+            "number",
+            "ndigits=None"
+          ]
+        ]
+      ],
+      [
+        "type",
+        "type",
+        "Return object type",
+        [
+          [
+            "object"
+          ]
+        ]
+      ],
+      [
+        "repr",
+        "str",
+        "Printable representation",
+        [
+          [
+            "object"
+          ]
+        ]
+      ],
+      [
+        "format",
+        "str",
+        "Format a value",
+        [
+          [
+            "value",
+            "format_spec=''"
+          ]
+        ]
+      ],
+      [
+        "any",
+        "bool",
+        "True if any item is true",
+        [
+          [
+            "iterable"
+          ]
+        ]
+      ],
+      [
+        "all",
+        "bool",
+        "True if all items are true",
+        [
+          [
+            "iterable"
+          ]
+        ]
+      ],
+      [
+        "ord",
+        "int",
+        "Unicode code point",
+        [
+          [
+            "c"
+          ]
+        ]
+      ],
+      [
+        "chr",
+        "str",
+        "Character from code point",
+        [
+          [
+            "i"
+          ]
+        ]
+      ],
+      [
+        "hex",
+        "str",
+        "Hexadecimal string",
+        [
+          [
+            "x"
+          ]
+        ]
+      ],
+      [
+        "bin",
+        "str",
+        "Binary string",
+        [
+          [
+            "x"
+          ]
+        ]
+      ],
+      [
+        "oct",
+        "str",
+        "Octal string",
+        [
+          [
+            "x"
+          ]
+        ]
+      ],
+      [
+        "json.dumps",
+        "str",
+        "Serialize object to JSON",
+        [
+          [
+            "obj",
+            "indent=None",
+            "ensure_ascii=True"
+          ]
+        ]
+      ],
+      [
+        "json.loads",
+        "object",
+        "Parse JSON string",
+        [
+          [
+            "s"
+          ]
+        ]
+      ],
+      [
+        "os.path.join",
+        "str",
+        "Join path components",
+        [
+          [
+            "path",
+            "*paths"
+          ]
+        ]
+      ],
+      [
+        "re.search",
+        "Match",
+        "Search pattern in string",
+        [
+          [
+            "pattern",
+            "string",
+            "flags=0"
+          ]
+        ]
+      ],
+      [
+        "re.match",
+        "Match",
+        "Match pattern at start",
+        [
+          [
+            "pattern",
+            "string",
+            "flags=0"
+          ]
+        ]
+      ],
+      [
+        "re.findall",
+        "list",
+        "Find all pattern matches",
+        [
+          [
+            "pattern",
+            "string",
+            "flags=0"
+          ]
+        ]
+      ],
+      [
+        "re.sub",
+        "str",
+        "Replace pattern matches",
+        [
+          [
+            "pattern",
+            "repl",
+            "string",
+            "count=0",
+            "flags=0"
+          ]
+        ]
+      ]
+    ]
+  ],
+  "javascript.xml": [
+    "JavaScript/TypeScript",
+    true,
+    [
+      [
+        "console.log",
+        "void",
+        "Write to console",
+        [
+          [
+            "*data"
+          ]
+        ]
+      ],
+      [
+        "console.error",
+        "void",
+        "Write an error to console",
+        [
+          [
+            "*data"
+          ]
+        ]
+      ],
+      [
+        "parseInt",
+        "number",
+        "Parse integer with radix",
+        [
+          [
+            "string",
+            "radix"
+          ]
+        ]
+      ],
+      [
+        "parseFloat",
+        "number",
+        "Parse a float",
+        [
+          [
+            "string"
+          ]
+        ]
+      ],
+      [
+        "isNaN",
+        "boolean",
+        "Check whether value is NaN",
+        [
+          [
+            "value"
+          ]
+        ]
+      ],
+      [
+        "JSON.stringify",
+        "string",
+        "Serialize a value to JSON",
+        [
+          [
+            "value",
+            "replacer",
+            "space"
+          ]
+        ]
+      ],
+      [
+        "JSON.parse",
+        "any",
+        "Parse a JSON string",
+        [
+          [
+            "text",
+            "reviver"
+          ]
+        ]
+      ],
+      [
+        "Array.isArray",
+        "boolean",
+        "Check whether value is an array",
+        [
+          [
+            "value"
+          ]
+        ]
+      ],
+      [
+        "Object.keys",
+        "string[]",
+        "Own enumerable property names",
+        [
+          [
+            "obj"
+          ]
+        ]
+      ],
+      [
+        "Object.values",
+        "any[]",
+        "Own enumerable property values",
+        [
+          [
+            "obj"
+          ]
+        ]
+      ],
+      [
+        "Object.entries",
+        "[string, any][]",
+        "Own enumerable key/value pairs",
+        [
+          [
+            "obj"
+          ]
+        ]
+      ],
+      [
+        "Math.abs",
+        "number",
+        "Absolute value",
+        [
+          [
+            "x"
+          ]
+        ]
+      ],
+      [
+        "Math.max",
+        "number",
+        "Largest value",
+        [
+          [
+            "*values"
+          ]
+        ]
+      ],
+      [
+        "Math.min",
+        "number",
+        "Smallest value",
+        [
+          [
+            "*values"
+          ]
+        ]
+      ],
+      [
+        "Math.round",
+        "number",
+        "Round to nearest integer",
+        [
+          [
+            "x"
+          ]
+        ]
+      ],
+      [
+        "Math.floor",
+        "number",
+        "Round down",
+        [
+          [
+            "x"
+          ]
+        ]
+      ],
+      [
+        "Math.ceil",
+        "number",
+        "Round up",
+        [
+          [
+            "x"
+          ]
+        ]
+      ],
+      [
+        "Math.random",
+        "number",
+        "Random number in [0, 1)",
+        [
+          []
+        ]
+      ],
+      [
+        "setTimeout",
+        "number",
+        "Run callback after delay",
+        [
+          [
+            "callback",
+            "delay",
+            "*args"
+          ]
+        ]
+      ],
+      [
+        "setInterval",
+        "number",
+        "Run callback repeatedly",
+        [
+          [
+            "callback",
+            "delay",
+            "*args"
+          ]
+        ]
+      ],
+      [
+        "clearTimeout",
+        "void",
+        "Cancel timeout",
+        [
+          [
+            "id"
+          ]
+        ]
+      ],
+      [
+        "fetch",
+        "Promise<Response>",
+        "Fetch a resource",
+        [
+          [
+            "input",
+            "init"
+          ]
+        ]
+      ],
+      [
+        "document.querySelector",
+        "Element | null",
+        "First matching element",
+        [
+          [
+            "selector"
+          ]
+        ]
+      ],
+      [
+        "document.querySelectorAll",
+        "NodeList",
+        "All matching elements",
+        [
+          [
+            "selector"
+          ]
+        ]
+      ]
+    ]
+  ],
+  "java.xml": [
+    "Java/C#/Kotlin/Scala/Groovy",
+    false,
+    [
+      [
+        "System.out.println",
+        "void",
+        "Print a line",
+        [
+          [],
+          [
+            "Object x"
+          ]
+        ]
+      ],
+      [
+        "System.out.print",
+        "void",
+        "Print a value",
+        [
+          [
+            "Object x"
+          ]
+        ]
+      ],
+      [
+        "System.out.printf",
+        "PrintStream",
+        "Formatted output",
+        [
+          [
+            "String format",
+            "Object... args"
+          ]
+        ]
+      ],
+      [
+        "String.format",
+        "String",
+        "Format a string",
+        [
+          [
+            "String format",
+            "Object... args"
+          ]
+        ]
+      ],
+      [
+        "Math.max",
+        "int",
+        "Larger value",
+        [
+          [
+            "int a",
+            "int b"
+          ]
+        ]
+      ],
+      [
+        "Math.min",
+        "int",
+        "Smaller value",
+        [
+          [
+            "int a",
+            "int b"
+          ]
+        ]
+      ],
+      [
+        "Math.abs",
+        "int",
+        "Absolute value",
+        [
+          [
+            "int a"
+          ]
+        ]
+      ],
+      [
+        "Math.sqrt",
+        "double",
+        "Square root",
+        [
+          [
+            "double a"
+          ]
+        ]
+      ],
+      [
+        "Integer.parseInt",
+        "int",
+        "Parse integer",
+        [
+          [
+            "String s"
+          ]
+        ]
+      ],
+      [
+        "Double.parseDouble",
+        "double",
+        "Parse double",
+        [
+          [
+            "String s"
+          ]
+        ]
+      ],
+      [
+        "Arrays.sort",
+        "void",
+        "Sort an array",
+        [
+          [
+            "Object[] a"
+          ]
+        ]
+      ],
+      [
+        "Arrays.toString",
+        "String",
+        "Array to string",
+        [
+          [
+            "Object[] a"
+          ]
+        ]
+      ],
+      [
+        "List.of",
+        "List",
+        "Create immutable list",
+        [
+          [
+            "E... elements"
+          ]
+        ]
+      ],
+      [
+        "Map.of",
+        "Map",
+        "Create immutable map",
+        [
+          [
+            "K k1",
+            "V v1"
+          ]
+        ]
+      ],
+      [
+        "Files.readString",
+        "String",
+        "Read file as string",
+        [
+          [
+            "Path path"
+          ]
+        ]
+      ],
+      [
+        "Files.writeString",
+        "Path",
+        "Write string to file",
+        [
+          [
+            "Path path",
+            "CharSequence cs"
+          ]
+        ]
+      ]
+    ]
+  ],
+  "go.xml": [
+    "Go",
+    false,
+    [
+      [
+        "fmt.Println",
+        "(int, error)",
+        "Print values with newline",
+        [
+          [
+            "a ...any"
+          ]
+        ]
+      ],
+      [
+        "fmt.Printf",
+        "(int, error)",
+        "Formatted output",
+        [
+          [
+            "format string",
+            "a ...any"
+          ]
+        ]
+      ],
+      [
+        "fmt.Sprintf",
+        "string",
+        "Format string",
+        [
+          [
+            "format string",
+            "a ...any"
+          ]
+        ]
+      ],
+      [
+        "len",
+        "int",
+        "Length of value",
+        [
+          [
+            "v"
+          ]
+        ]
+      ],
+      [
+        "cap",
+        "int",
+        "Capacity of slice or map",
+        [
+          [
+            "v"
+          ]
+        ]
+      ],
+      [
+        "make",
+        "Type",
+        "Allocate and initialize",
+        [
+          [
+            "t Type",
+            "len int"
+          ]
+        ]
+      ],
+      [
+        "new",
+        "*Type",
+        "Allocate zeroed value",
+        [
+          [
+            "t Type"
+          ]
+        ]
+      ],
+      [
+        "append",
+        "[]T",
+        "Append to slice",
+        [
+          [
+            "slice []T",
+            "elems ...T"
+          ]
+        ]
+      ],
+      [
+        "copy",
+        "int",
+        "Copy slice elements",
+        [
+          [
+            "dst []T",
+            "src []T"
+          ]
+        ]
+      ],
+      [
+        "delete",
+        "void",
+        "Delete map entry",
+        [
+          [
+            "m map[K]V",
+            "key K"
+          ]
+        ]
+      ],
+      [
+        "panic",
+        "void",
+        "Stop normal execution",
+        [
+          [
+            "v any"
+          ]
+        ]
+      ],
+      [
+        "recover",
+        "any",
+        "Recover from panic",
+        [
+          []
+        ]
+      ],
+      [
+        "strings.Contains",
+        "bool",
+        "Check substring",
+        [
+          [
+            "s string",
+            "substr string"
+          ]
+        ]
+      ],
+      [
+        "strings.Split",
+        "[]string",
+        "Split string",
+        [
+          [
+            "s string",
+            "sep string"
+          ]
+        ]
+      ],
+      [
+        "strings.Join",
+        "string",
+        "Join strings",
+        [
+          [
+            "elems []string",
+            "sep string"
+          ]
+        ]
+      ],
+      [
+        "strings.TrimSpace",
+        "string",
+        "Trim surrounding whitespace",
+        [
+          [
+            "s string"
+          ]
+        ]
+      ],
+      [
+        "strconv.Atoi",
+        "(int, error)",
+        "String to int",
+        [
+          [
+            "s string"
+          ]
+        ]
+      ],
+      [
+        "strconv.Itoa",
+        "string",
+        "Int to string",
+        [
+          [
+            "i int"
+          ]
+        ]
+      ],
+      [
+        "os.ReadFile",
+        "([]byte, error)",
+        "Read a file",
+        [
+          [
+            "name string"
+          ]
+        ]
+      ],
+      [
+        "os.WriteFile",
+        "error",
+        "Write a file",
+        [
+          [
+            "name string",
+            "data []byte",
+            "perm fs.FileMode"
+          ]
+        ]
+      ],
+      [
+        "time.Sleep",
+        "void",
+        "Pause execution",
+        [
+          [
+            "d time.Duration"
+          ]
+        ]
+      ]
+    ]
+  ],
+  "rust.xml": [
+    "Rust",
+    false,
+    [
+      [
+        "Vec::new",
+        "Vec<T>",
+        "Create an empty vector",
+        [
+          []
+        ]
+      ],
+      [
+        "Vec::with_capacity",
+        "Vec<T>",
+        "Create vector with capacity",
+        [
+          [
+            "capacity usize"
+          ]
+        ]
+      ],
+      [
+        "String::from",
+        "String",
+        "Create owned string",
+        [
+          [
+            "s &str"
+          ]
+        ]
+      ],
+      [
+        "String::new",
+        "String",
+        "Create empty string",
+        [
+          []
+        ]
+      ],
+      [
+        "Box::new",
+        "Box<T>",
+        "Allocate on heap",
+        [
+          [
+            "value T"
+          ]
+        ]
+      ],
+      [
+        "Rc::new",
+        "Rc<T>",
+        "Shared reference-counted value",
+        [
+          [
+            "value T"
+          ]
+        ]
+      ],
+      [
+        "Arc::new",
+        "Arc<T>",
+        "Atomic reference-counted value",
+        [
+          [
+            "value T"
+          ]
+        ]
+      ],
+      [
+        "Option::unwrap",
+        "T",
+        "Unwrap Some or panic",
+        [
+          [
+            "self"
+          ]
+        ]
+      ],
+      [
+        "Result::unwrap",
+        "T",
+        "Unwrap Ok or panic",
+        [
+          [
+            "self"
+          ]
+        ]
+      ],
+      [
+        "Result::expect",
+        "T",
+        "Unwrap Ok or panic with message",
+        [
+          [
+            "self",
+            "msg &str"
+          ]
+        ]
+      ],
+      [
+        "drop",
+        "void",
+        "Drop a value",
+        [
+          [
+            "value T"
+          ]
+        ]
+      ],
+      [
+        "fs::read_to_string",
+        "io::Result<String>",
+        "Read file as UTF-8",
+        [
+          [
+            "path P"
+          ]
+        ]
+      ],
+      [
+        "fs::write",
+        "io::Result<()>",
+        "Write bytes to file",
+        [
+          [
+            "path P",
+            "contents C"
+          ]
+        ]
+      ],
+      [
+        "env::args",
+        "Args",
+        "Iterate over arguments",
+        [
+          []
+        ]
+      ]
+    ]
+  ],
+  "sql.xml": [
+    "SQL",
+    true,
+    [
+      [
+        "COUNT",
+        "int",
+        "Count rows",
+        [
+          [
+            "expression"
+          ],
+          [
+            "*"
+          ]
+        ]
+      ],
+      [
+        "SUM",
+        "number",
+        "Sum values",
+        [
+          [
+            "expression"
+          ]
+        ]
+      ],
+      [
+        "AVG",
+        "number",
+        "Average values",
+        [
+          [
+            "expression"
+          ]
+        ]
+      ],
+      [
+        "MIN",
+        "value",
+        "Minimum value",
+        [
+          [
+            "expression"
+          ]
+        ]
+      ],
+      [
+        "MAX",
+        "value",
+        "Maximum value",
+        [
+          [
+            "expression"
+          ]
+        ]
+      ],
+      [
+        "COALESCE",
+        "value",
+        "First non-null value",
+        [
+          [
+            "value",
+            "*values"
+          ]
+        ]
+      ],
+      [
+        "NULLIF",
+        "value",
+        "Null when values are equal",
+        [
+          [
+            "value",
+            "compare"
+          ]
+        ]
+      ],
+      [
+        "CAST",
+        "value",
+        "Cast expression to type",
+        [
+          [
+            "expression AS type"
+          ]
+        ]
+      ],
+      [
+        "LENGTH",
+        "int",
+        "String length",
+        [
+          [
+            "string"
+          ]
+        ]
+      ],
+      [
+        "LOWER",
+        "string",
+        "Convert to lowercase",
+        [
+          [
+            "string"
+          ]
+        ]
+      ],
+      [
+        "UPPER",
+        "string",
+        "Convert to uppercase",
+        [
+          [
+            "string"
+          ]
+        ]
+      ],
+      [
+        "TRIM",
+        "string",
+        "Remove surrounding spaces",
+        [
+          [
+            "string"
+          ]
+        ]
+      ],
+      [
+        "SUBSTRING",
+        "string",
+        "Extract a substring",
+        [
+          [
+            "string",
+            "start",
+            "length"
+          ]
+        ]
+      ],
+      [
+        "ROUND",
+        "number",
+        "Round a number",
+        [
+          [
+            "number",
+            "decimals"
+          ]
+        ]
+      ],
+      [
+        "NOW",
+        "timestamp",
+        "Current date and time",
+        [
+          []
+        ]
+      ]
+    ]
+  ],
+  "php.xml": [
+    "PHP",
+    true,
+    [
+      [
+        "strlen",
+        "int",
+        "String length",
+        [
+          [
+            "string $string"
+          ]
+        ]
+      ],
+      [
+        "count",
+        "int",
+        "Count elements",
+        [
+          [
+            "Countable|array $value",
+            "int $mode=0"
+          ]
+        ]
+      ],
+      [
+        "array_map",
+        "array",
+        "Apply callback to array",
+        [
+          [
+            "?callable $callback",
+            "array $array",
+            "...$arrays"
+          ]
+        ]
+      ],
+      [
+        "array_filter",
+        "array",
+        "Filter array",
+        [
+          [
+            "array $array",
+            "?callable $callback=null",
+            "int $mode=0"
+          ]
+        ]
+      ],
+      [
+        "array_merge",
+        "array",
+        "Merge arrays",
+        [
+          [
+            "array ...$arrays"
+          ]
+        ]
+      ],
+      [
+        "array_keys",
+        "array",
+        "Return array keys",
+        [
+          [
+            "array $array"
+          ]
+        ]
+      ],
+      [
+        "array_values",
+        "array",
+        "Return array values",
+        [
+          [
+            "array $array"
+          ]
+        ]
+      ],
+      [
+        "in_array",
+        "bool",
+        "Check value in array",
+        [
+          [
+            "mixed $needle",
+            "array $haystack",
+            "bool $strict=false"
+          ]
+        ]
+      ],
+      [
+        "explode",
+        "array",
+        "Split string",
+        [
+          [
+            "string $separator",
+            "string $string",
+            "int $limit=PHP_INT_MAX"
+          ]
+        ]
+      ],
+      [
+        "implode",
+        "string",
+        "Join array elements",
+        [
+          [
+            "string $separator",
+            "array $array"
+          ]
+        ]
+      ],
+      [
+        "str_replace",
+        "string",
+        "Replace occurrences",
+        [
+          [
+            "array|string $search",
+            "array|string $replace",
+            "array|string $subject"
+          ]
+        ]
+      ],
+      [
+        "strpos",
+        "int|false",
+        "Find substring position",
+        [
+          [
+            "string $haystack",
+            "string $needle",
+            "int $offset=0"
+          ]
+        ]
+      ],
+      [
+        "substr",
+        "string",
+        "Extract substring",
+        [
+          [
+            "string $string",
+            "int $offset",
+            "?int $length=null"
+          ]
+        ]
+      ],
+      [
+        "trim",
+        "string",
+        "Strip surrounding whitespace",
+        [
+          [
+            "string $string",
+            "string $characters=\" \\n\\r\\t\\v\\0\""
+          ]
+        ]
+      ],
+      [
+        "sprintf",
+        "string",
+        "Formatted string",
+        [
+          [
+            "string $format",
+            "mixed ...$values"
+          ]
+        ]
+      ],
+      [
+        "json_encode",
+        "string|false",
+        "Serialize to JSON",
+        [
+          [
+            "mixed $value",
+            "int $flags=0",
+            "int $depth=512"
+          ]
+        ]
+      ],
+      [
+        "json_decode",
+        "mixed",
+        "Decode JSON",
+        [
+          [
+            "string $json",
+            "?bool $associative=null",
+            "int $depth=512"
+          ]
+        ]
+      ],
+      [
+        "file_get_contents",
+        "string|false",
+        "Read entire file",
+        [
+          [
+            "string $filename"
+          ]
+        ]
+      ],
+      [
+        "file_put_contents",
+        "int|false",
+        "Write data to file",
+        [
+          [
+            "string $filename",
+            "mixed $data"
+          ]
+        ]
+      ],
+      [
+        "preg_match",
+        "int|false",
+        "Match regular expression",
+        [
+          [
+            "string $pattern",
+            "string $subject",
+            "array &$matches=null"
+          ]
+        ]
+      ],
+      [
+        "preg_replace",
+        "string|array|null",
+        "Replace regex matches",
+        [
+          [
+            "string|array $pattern",
+            "string|array $replacement",
+            "string|array $subject"
+          ]
+        ]
+      ]
+    ]
+  ]
+}

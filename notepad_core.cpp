@@ -15,20 +15,17 @@
 #include <map>
 #include <mutex>
 #include <string_view>
+#include <memory>
 
 namespace fs = std::filesystem;
 
-#ifdef _WIN32
-#  ifndef _WIN32_WINNT
-#    define _WIN32_WINNT 0x0602
-#  endif
-#  define EXPORT extern "C" __declspec(dllexport)
-#  include <windows.h>
-#  include <shellapi.h>
-#  include <objbase.h>
-#else
-#  define EXPORT extern "C" __attribute__((visibility("default")))
+#ifndef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0602
 #endif
+#define EXPORT extern "C" __declspec(dllexport)
+#include <windows.h>
+#include <shellapi.h>
+#include <objbase.h>
 
 static size_t utf8_len(unsigned char c) {
     if (c < 0x80) return 1;
@@ -109,7 +106,6 @@ static void sort_ac_candidates(std::vector<T>& cands) {
 }
 
 static std::string utf16_to_utf8(const std::string& utf16, bool is_le) {
-#ifdef _WIN32
     if (utf16.empty()) return "";
     int wlen = (int)(utf16.size() / 2);
     if (wlen <= 0) return "";
@@ -123,14 +119,9 @@ static std::string utf16_to_utf8(const std::string& utf16, bool is_le) {
     std::string utf8(len, 0);
     WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), wlen, &utf8[0], len, NULL, NULL);
     return utf8;
-#else
-    (void)is_le;
-    return utf16;
-#endif
 }
 
 static std::string ansi_to_utf8(const std::string& ansi) {
-#ifdef _WIN32
     if (ansi.empty()) return "";
     int wlen = MultiByteToWideChar(CP_ACP, 0, ansi.c_str(), (int)ansi.length(), NULL, 0);
     if (wlen <= 0) return "";
@@ -141,9 +132,6 @@ static std::string ansi_to_utf8(const std::string& ansi) {
     std::string utf8(len, 0);
     WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), wlen, &utf8[0], len, NULL, NULL);
     return utf8;
-#else
-    return ansi;
-#endif
 }
 
 static char* dup_string(const std::string& s, int* out_len) {
@@ -159,13 +147,9 @@ EXPORT char* np_read_file(const char* path, int* out_enc_id, int* out_line_endin
     *out_enc_id = 0; *out_line_ending = 0; *out_len = 0;
     if (!path) return nullptr;
     std::ifstream file;
-#ifdef _WIN32
     try {
         file.open(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     } catch (...) { return nullptr; }
-#else
-    file.open(path, std::ios::binary | std::ios::ate);
-#endif
     if (!file) return nullptr;
     std::streamsize size = file.tellg();
     if (size < 0) return nullptr;
@@ -2327,9 +2311,6 @@ EXPORT int* np_syntax_highlight(const char* text, const char* filename, const ch
     return res3;
 }
 
-EXPORT int* np_cpp_highlight(const char* text, int* out_count) {
-    return np_syntax_highlight(text, "file.cpp", "cpp", out_count);
-}
 static inline unsigned char np_ascii_lower(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (unsigned char)(c - 'A' + 'a') : c;
 }
@@ -2384,18 +2365,86 @@ static bool np_compile_regex(const std::string& pat, bool match_case, std::regex
     return true;
 }
 
+static bool np_collect_matches(const std::string& src, const std::string& pat, bool use_regex,
+                               bool match_case, std::vector<std::pair<size_t, size_t>>& ms) {
+    if (use_regex) {
+        std::regex re;
+        if (!np_compile_regex(pat, match_case, re)) return false;
+        try { np_regex_matches_re(src.data(), src.size(), re, ms); } catch (...) { return false; }
+    } else {
+        ms = np_literal_matches(src, pat, match_case);
+    }
+    return true;
+}
+
+struct NpFindSession {
+    std::vector<int> ranges;
+    std::vector<int> line_starts;
+    int total_chars;
+};
+
+static void np_build_line_starts(const std::string& s, std::vector<int>& starts, int* out_total) {
+    starts.clear();
+    starts.push_back(0);
+    int cc = 0;
+    size_t k = 0;
+    while (k < s.size()) {
+        unsigned char c = (unsigned char)s[k];
+        size_t n = 1;
+        if ((c & 0x80) == 0) n = 1;
+        else if ((c & 0xE0) == 0xC0) n = 2;
+        else if ((c & 0xF0) == 0xE0) n = 3;
+        else if ((c & 0xF8) == 0xF0) n = 4;
+        else n = 1;
+        bool ok = k + n <= s.size();
+        if (ok && n > 1) {
+            for (size_t j = 1; j < n; j++) {
+                if (((unsigned char)s[k + j] & 0xC0) != 0x80) { ok = false; break; }
+            }
+        }
+        if (!ok) n = 1;
+        if (c == '\n') starts.push_back(cc + 1);
+        ++cc;
+        k += n;
+    }
+    if (out_total) *out_total = cc;
+}
+
+static int np_find_line_offset(const NpFindSession* s, int line, int col) {
+    if (!s || s->line_starts.empty()) return 0;
+    if (line < 1) line = 1;
+    if (line > (int)s->line_starts.size()) return s->total_chars;
+    int base = s->line_starts[line - 1];
+    int end = (line < (int)s->line_starts.size()) ? s->line_starts[line] - 1 : s->total_chars;
+    if (end < base) end = base;
+    long long off = (long long)base + (col > 0 ? col : 0);
+    if (off > end) off = end;
+    if (off > s->total_chars) off = s->total_chars;
+    return (int)off;
+}
+
+static void np_find_offset_cell(const NpFindSession* s, int off, int* out_line, int* out_col) {
+    int total = (int)s->line_starts.size();
+    if (off <= 0) { *out_line = 1; *out_col = 0; return; }
+    if (off >= s->total_chars) {
+        *out_line = total;
+        *out_col = s->total_chars - s->line_starts[total - 1];
+        return;
+    }
+    auto it = std::upper_bound(s->line_starts.begin(), s->line_starts.end(), off);
+    int idx = (int)(it - s->line_starts.begin()) - 1;
+    if (idx < 0) idx = 0;
+    if (idx >= total) idx = total - 1;
+    *out_line = idx + 1;
+    *out_col = off - s->line_starts[idx];
+}
+
 EXPORT int* np_find_all(const char* text, const char* pattern, int use_regex, int match_case, int* out_count) {
     *out_count = 0;
     if (!text || !pattern || !*pattern) return nullptr;
     std::string src(text), pat(pattern);
     std::vector<std::pair<size_t, size_t>> ms;
-    if (use_regex) {
-        std::regex re;
-        if (!np_compile_regex(pat, match_case != 0, re)) return nullptr;
-        try { np_regex_matches_re(src.data(), src.size(), re, ms); } catch (...) { return nullptr; }
-    } else {
-        ms = np_literal_matches(src, pat, match_case != 0);
-    }
+    if (!np_collect_matches(src, pat, use_regex != 0, match_case != 0, ms)) return nullptr;
     if (ms.empty()) {
         int* r = (int*)malloc(sizeof(int));
         if (r) *r = 0;
@@ -2415,6 +2464,115 @@ EXPORT int* np_find_all(const char* text, const char* pattern, int use_regex, in
     if (!r) { *out_count = 0; return nullptr; }
     memcpy(r, out.data(), out.size() * sizeof(int));
     return r;
+}
+
+EXPORT void* np_find_session_create(const char* text, const char* pattern, int use_regex, int match_case) {
+    if (!text || !pattern || !*pattern) return nullptr;
+    std::string src(text), pat(pattern);
+    std::vector<std::pair<size_t, size_t>> ms;
+    if (!np_collect_matches(src, pat, use_regex != 0, match_case != 0, ms)) return nullptr;
+    NpFindSession* s = new NpFindSession();
+    bool ascii = np_is_ascii_only(src);
+    std::vector<int> idx;
+    if (!ascii) idx = build_char_index(src);
+    s->ranges.reserve(ms.size() * 2);
+    for (const auto& m : ms) {
+        s->ranges.push_back(ascii ? (int)m.first : idx[m.first]);
+        s->ranges.push_back(ascii ? (int)m.second : idx[m.second]);
+    }
+    np_build_line_starts(src, s->line_starts, &s->total_chars);
+    return s;
+}
+
+EXPORT int* np_find_session_ranges(void* handle, int* out_count) {
+    *out_count = 0;
+    NpFindSession* s = (NpFindSession*)handle;
+    if (!s || s->ranges.empty()) return nullptr;
+    size_t bytes = s->ranges.size() * sizeof(int);
+    int* out = (int*)malloc(bytes);
+    if (!out) return nullptr;
+    memcpy(out, s->ranges.data(), bytes);
+    *out_count = (int)s->ranges.size();
+    return out;
+}
+
+EXPORT int* np_find_session_visible(void* handle, int start_line, int start_col,
+                                    int end_line, int end_col, int max_results, int* out_count) {
+    *out_count = 0;
+    NpFindSession* s = (NpFindSession*)handle;
+    if (!s || s->ranges.empty()) return nullptr;
+    int lo = np_find_line_offset(s, start_line, start_col);
+    int hi = np_find_line_offset(s, end_line, end_col);
+    if (hi < lo) std::swap(lo, hi);
+    lo = std::max(0, lo - 512);
+    hi += 512;
+    size_t n = s->ranges.size() / 2;
+    size_t left = 0, right = n;
+    while (left < right) {
+        size_t mid = left + (right - left) / 2;
+        if (s->ranges[mid * 2 + 1] <= lo) left = mid + 1;
+        else right = mid;
+    }
+    int limit = max_results > 0 ? max_results : 5000;
+    std::vector<int> out;
+    out.reserve(std::min((size_t)limit, (size_t)256) * 2);
+    for (size_t i = left; i < n && (int)(out.size() / 2) < limit; i++) {
+        int rs = s->ranges[i * 2];
+        int re = s->ranges[i * 2 + 1];
+        if (rs > hi) break;
+        out.push_back(rs);
+        out.push_back(re);
+    }
+    if (out.empty()) return nullptr;
+    int* res = (int*)malloc(out.size() * sizeof(int));
+    if (!res) return nullptr;
+    memcpy(res, out.data(), out.size() * sizeof(int));
+    *out_count = (int)out.size();
+    return res;
+}
+
+EXPORT int* np_find_session_visible_cells(void* handle, int start_line, int start_col,
+                                          int end_line, int end_col, int max_results, int* out_count) {
+    *out_count = 0;
+    NpFindSession* s = (NpFindSession*)handle;
+    if (!s || s->ranges.empty()) return nullptr;
+    int lo = np_find_line_offset(s, start_line, start_col);
+    int hi = np_find_line_offset(s, end_line, end_col);
+    if (hi < lo) std::swap(lo, hi);
+    lo = std::max(0, lo - 512);
+    hi += 512;
+    size_t n = s->ranges.size() / 2;
+    size_t left = 0, right = n;
+    while (left < right) {
+        size_t mid = left + (right - left) / 2;
+        if (s->ranges[mid * 2 + 1] <= lo) left = mid + 1;
+        else right = mid;
+    }
+    int limit = max_results > 0 ? max_results : 5000;
+    std::vector<int> out;
+    out.reserve(std::min((size_t)limit, (size_t)256) * 4);
+    for (size_t i = left; i < n && (int)(out.size() / 4) < limit; i++) {
+        int rs = s->ranges[i * 2];
+        int re = s->ranges[i * 2 + 1];
+        if (rs > hi) break;
+        int sl = 1, sc = 0, el = 1, ec = 0;
+        np_find_offset_cell(s, rs, &sl, &sc);
+        np_find_offset_cell(s, re, &el, &ec);
+        out.push_back(sl);
+        out.push_back(sc);
+        out.push_back(el);
+        out.push_back(ec);
+    }
+    if (out.empty()) return nullptr;
+    int* res = (int*)malloc(out.size() * sizeof(int));
+    if (!res) return nullptr;
+    memcpy(res, out.data(), out.size() * sizeof(int));
+    *out_count = (int)out.size();
+    return res;
+}
+
+EXPORT void np_find_session_destroy(void* handle) {
+    delete (NpFindSession*)handle;
 }
 
 template <typename Iter>
@@ -3685,7 +3843,6 @@ EXPORT char* np_scan_symbols(const char* text, const char* filename, const char*
     return dup_string(json, nullptr);
 }
 
-#ifdef _WIN32
 static std::wstring np_utf8_to_wide(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -3702,7 +3859,6 @@ static std::string np_wide_to_utf8(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &out[0], n, nullptr, nullptr);
     return out;
 }
-#endif
 
 static std::string np_utf16_to_utf8(const std::string& raw, bool little_endian) {
     std::string out;
@@ -3784,11 +3940,7 @@ EXPORT char* np_find_in_files(const char* root_dir, const char* pattern,
     if (!root_dir || !*root_dir || !pattern || !*pattern) return nullptr;
     namespace fs = std::filesystem;
     std::string root_str(root_dir);
-#ifdef _WIN32
     fs::path root(np_utf8_to_wide(root_str));
-#else
-    fs::path root(root_str);
-#endif
     std::regex re;
     if (use_regex && !np_compile_regex(pattern, match_case != 0, re)) return nullptr;
 
@@ -3829,12 +3981,7 @@ EXPORT char* np_find_in_files(const char* root_dir, const char* pattern,
                 if (ec) { ec.clear(); it.disable_recursion_pending(); continue; }
                 const fs::directory_entry& de = *it;
                 std::error_code e2;
-                std::string name;
-#ifdef _WIN32
-                name = np_wide_to_utf8(de.path().filename().wstring());
-#else
-                name = de.path().filename().string();
-#endif
+                std::string name = np_wide_to_utf8(de.path().filename().wstring());
                 if (de.is_directory(e2)) {
                     std::string lname = np_to_lower_str(name);
                     if (skip_dirs.count(lname) || (!name.empty() && name[0] == '.'))
@@ -3853,12 +4000,7 @@ EXPORT char* np_find_in_files(const char* root_dir, const char* pattern,
                 const fs::directory_entry& de = *it;
                 std::error_code e2;
                 if (!de.is_regular_file(e2)) continue;
-                std::string name;
-#ifdef _WIN32
-                name = np_wide_to_utf8(de.path().filename().wstring());
-#else
-                name = de.path().filename().string();
-#endif
+                std::string name = np_wide_to_utf8(de.path().filename().wstring());
                 if (!np_ext_allowed(name, exts)) continue;
                 files.push_back(de.path());
             }
@@ -3884,11 +4026,7 @@ EXPORT char* np_find_in_files(const char* root_dir, const char* pattern,
         }
         if (local.empty()) continue;
         matched_files++;
-#ifdef _WIN32
         std::string path_utf8 = np_wide_to_utf8(f.wstring());
-#else
-        std::string path_utf8 = f.string();
-#endif
         std::string path_json = np_json_escape(path_utf8);
         int line_no = 1;
         size_t line_start = 0, scan_pos = 0;
@@ -3931,19 +4069,11 @@ static std::string np_folder_lower(std::string s) {
 }
 
 static fs::path np_folder_from_utf8(const std::string& s) {
-#ifdef _WIN32
     return fs::path(np_utf8_to_wide(s));
-#else
-    return fs::path(s);
-#endif
 }
 
 static std::string np_folder_to_utf8(const fs::path& p) {
-#ifdef _WIN32
     return np_wide_to_utf8(p.wstring());
-#else
-    return p.string();
-#endif
 }
 
 static std::unordered_set<std::string> np_folder_parse_hidden(const char* hidden_dirs) {
@@ -3970,12 +4100,8 @@ static std::unordered_set<std::string> np_folder_parse_hidden(const char* hidden
 static bool np_folder_is_directory(const fs::directory_entry& de) {
     std::error_code ec;
     if (de.is_directory(ec)) return true;
-#ifdef _WIN32
     DWORD attrs = GetFileAttributesW(de.path().c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-#else
-    return false;
-#endif
 }
 
 struct NpFolderEntry {
@@ -4084,7 +4210,6 @@ EXPORT int np_fs_create(const char* path, int is_dir) {
     fs::path p = np_folder_from_utf8(path);
     std::error_code ec;
     if (fs::exists(p, ec)) return 2;
-#ifdef _WIN32
     if (is_dir) {
         if (fs::create_directory(p, ec) && !ec) return 0;
         return ec && ec != std::errc::file_exists ? 3 : 2;
@@ -4096,15 +4221,6 @@ EXPORT int np_fs_create(const char* path, int is_dir) {
     }
     CloseHandle(h);
     return 0;
-#else
-    if (is_dir) {
-        if (fs::create_directory(p, ec) && !ec) return 0;
-        return ec && ec != std::errc::file_exists ? 3 : 2;
-    }
-    std::ofstream out(p, std::ios::binary);
-    if (!out) return 3;
-    return 0;
-#endif
 }
 
 EXPORT int np_fs_rename(const char* old_path, const char* new_path) {
@@ -4123,7 +4239,6 @@ EXPORT int np_fs_rename(const char* old_path, const char* new_path) {
 
 EXPORT int np_fs_delete_recycle(const char* path) {
     if (!path || !*path) return 1;
-#ifdef _WIN32
     fs::path p = np_folder_from_utf8(path);
     std::error_code ec;
     if (!fs::exists(p, ec)) return 4;
@@ -4146,9 +4261,6 @@ EXPORT int np_fs_delete_recycle(const char* path) {
     if (rc != 0) return 10 + rc;
     if (op.fAnyOperationsAborted) return 5;
     return 0;
-#else
-    return 3;
-#endif
 }
 
 EXPORT char* np_line_op(const char* text, int line, int op, int* out_line, int* out_len) {
@@ -4424,11 +4536,6 @@ static int* np_find_word_impl(const std::string& src, const std::string& pattern
     return r;
 }
 
-EXPORT int* np_find_word(const char* text, const char* word, int* out_count) {
-    if (out_count) *out_count = 0;
-    if (!text || !word || !*word) return nullptr;
-    return np_find_word_impl(std::string(text), std::string(word), out_count);
-}
 
 static bool np_py_space_cp(uint32_t cp) {
     if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f') return true;
@@ -4469,28 +4576,6 @@ EXPORT int* np_word_highlight(const char* text, const char* word, int max_chars,
     if (max_word_len > 0 && np_utf8_cp_count(tok) > max_word_len) return nullptr;
     if (max_chars > 0 && np_utf8_cp_count(src) > max_chars) return nullptr;
     return np_find_word_impl(src, tok, out_count);
-}
-
-EXPORT int* np_scan_whitespace(const char* text, int* out_count) {
-    if (out_count) *out_count = 0;
-    if (!text) return nullptr;
-    std::string s(text);
-    std::vector<int> idx = build_char_index(s);
-    std::vector<int> out;
-    for (size_t i = 0; i < s.size(); i++) {
-        unsigned char c = (unsigned char)s[i];
-        int kind = c == ' ' ? 0 : (c == '\t' ? 1 : (c == '\n' ? 2 : -1));
-        if (kind < 0) continue;
-        out.push_back(kind);
-        out.push_back(idx[i]);
-        out.push_back(idx[i + 1]);
-    }
-    if (out.empty()) return nullptr;
-    *out_count = (int)out.size();
-    int* r = (int*)malloc(out.size() * sizeof(int));
-    if (!r) { *out_count = 0; return nullptr; }
-    memcpy(r, out.data(), out.size() * sizeof(int));
-    return r;
 }
 
 EXPORT int* np_scan_whitespace_mapped(const char* text, int start_line, int start_col, int* out_count) {
@@ -5235,23 +5320,6 @@ EXPORT char* np_remove_line_numbers(const char* text, int* out_len) {
     return dup_string(res, out_len);
 }
 
-EXPORT char* np_get_indent(const char* line_text, int indent_size, int* out_len) {
-    *out_len = 0;
-    if (!line_text) return nullptr;
-    std::string line(line_text), indent;
-    size_t i = 0;
-    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) { indent += line[i]; i++; }
-    std::string stripped = line.substr(i);
-    if (!stripped.empty() && stripped[0] == '}') {
-        if (indent.length() >= (size_t)indent_size)
-            indent = indent.substr(0, indent.length() - indent_size);
-    }
-    size_t end = line.find_last_not_of(" \t\r\n");
-    if (end != std::string::npos && line[end] == '{')
-        indent += std::string(indent_size, ' ');
-    return dup_string(indent, out_len);
-}
-
 EXPORT void np_free(void* p) { free(p); }
 static std::u32string np_utf8_to_u32(const std::string& s) {
     std::u32string out;
@@ -5322,10 +5390,13 @@ static size_t np_utf8_char_count(const std::string& s) {
 struct NpJsonValue {
     enum Type { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } type = J_NULL;
     bool b = false;
+    bool is_int = false;
+    long long i64 = 0;
     double num = 0;
     std::string str;
     std::vector<NpJsonValue> arr;
     std::unordered_map<std::string, NpJsonValue> obj;
+    std::vector<std::string> keys;
 };
 
 static void np_json_skip_ws(const std::string& s, size_t& i) {
@@ -5430,6 +5501,7 @@ static bool np_json_parse_value(const std::string& s, size_t& i, NpJsonValue& ou
             i++;
             NpJsonValue v;
             if (!np_json_parse_value(s, i, v)) return false;
+            if (!out.obj.count(key)) out.keys.push_back(key);
             out.obj[key] = std::move(v);
             np_json_skip_ws(s, i);
             if (i < s.size() && s[i] == ',') { i++; continue; }
@@ -5450,15 +5522,22 @@ static bool np_json_parse_value(const std::string& s, size_t& i, NpJsonValue& ou
     if (c == '-' || (c >= '0' && c <= '9')) {
         size_t start = i;
         if (s[i] == '-') i++;
+        bool frac = false;
         while (i < s.size() && isdigit((unsigned char)s[i])) i++;
-        if (i < s.size() && s[i] == '.') { i++; while (i < s.size() && isdigit((unsigned char)s[i])) i++; }
+        if (i < s.size() && s[i] == '.') { frac = true; i++; while (i < s.size() && isdigit((unsigned char)s[i])) i++; }
         if (i < s.size() && (s[i]=='e'||s[i]=='E')) {
+            frac = true;
             i++;
             if (i < s.size() && (s[i]=='+'||s[i]=='-')) i++;
             while (i < s.size() && isdigit((unsigned char)s[i])) i++;
         }
         out.type = NpJsonValue::J_NUM;
-        out.num = strtod(s.substr(start, i - start).c_str(), nullptr);
+        std::string tok = s.substr(start, i - start);
+        out.num = strtod(tok.c_str(), nullptr);
+        if (!frac) {
+            out.is_int = true;
+            try { out.i64 = std::stoll(tok); } catch (...) { out.is_int = false; }
+        }
         return true;
     }
     return false;
@@ -6508,65 +6587,6 @@ EXPORT void np_auto_session_destroy(void* handle) {
     delete (NpAutoSession*)handle;
 }
 
-EXPORT int* np_find_matching_bracket(const char* text, int cursor_pos, int* out_count) {
-    if (out_count) *out_count = 0;
-    if (!text) return nullptr;
-    std::string src(text);
-    size_t blen = src.size();
-    if (blen == 0) return nullptr;
-
-    size_t bpos = np_char_to_byte(src, cursor_pos);
-    auto is_br = [](char ch) {
-        return ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}';
-    };
-    auto prev_start = [&](size_t b) -> size_t {
-        if (b == 0) return 0;
-        size_t p = b - 1;
-        while (p > 0 && ((unsigned char)src[p] & 0xC0) == 0x80) p--;
-        return p;
-    };
-    size_t target = blen; char ch = 0;
-    if (bpos < blen && is_br(src[bpos])) {
-        target = bpos; ch = src[bpos];
-    } else if (bpos > 0) {
-        size_t p = prev_start(bpos);
-        if (p < blen && is_br(src[p])) { target = p; ch = src[p]; }
-    }
-    if (target == blen) return nullptr;
-
-    long long match_byte = -1;
-    if (ch == '(' || ch == '[' || ch == '{') {
-        char open = ch;
-        char close = ch == '(' ? ')' : (ch == '[' ? ']' : '}');
-        int depth = 1;
-        for (size_t i = target + 1; i < blen; i++) {
-            char c = src[i];
-            if (c == open) depth++;
-            else if (c == close) { depth--; if (depth == 0) { match_byte = (long long)i; break; } }
-        }
-    } else {
-        char close = ch;
-        char open = ch == ')' ? '(' : (ch == ']' ? '[' : '{');
-        int depth = 1;
-        for (size_t i = target; i > 0;) {
-            i--;
-            char c = src[i];
-            if (c == close) depth++;
-            else if (c == open) { depth--; if (depth == 0) { match_byte = (long long)i; break; } }
-        }
-    }
-    if (match_byte < 0) return nullptr;
-
-    size_t mb = (size_t)match_byte;
-    size_t open_b = (ch == '(' || ch == '[' || ch == '{') ? target : mb;
-    size_t close_b = (ch == '(' || ch == '[' || ch == '{') ? mb : target;
-    int* res = (int*)malloc(2 * sizeof(int));
-    if (!res) return nullptr;
-    res[0] = np_byte_to_char(src, open_b);
-    res[1] = np_byte_to_char(src, close_b);
-    if (out_count) *out_count = 2;
-    return res;
-}
 struct NpMcCur {
     int a;
     int b;
@@ -7449,4 +7469,4111 @@ EXPORT int* np_filter_commands(const char* const* labels, const char* const* men
     for (int i = 0; i < n; i++) out[i] = scored[i].idx;
     if (out_count) *out_count = n;
     return out;
+}
+
+static bool np_native_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+}
+
+static std::string np_native_rtrim(const std::string& s) {
+    size_t e = s.size();
+    while (e > 0 && np_native_space((unsigned char)s[e - 1])) e--;
+    return s.substr(0, e);
+}
+
+static std::string np_native_trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && np_native_space((unsigned char)s[a])) a++;
+    while (b > a && np_native_space((unsigned char)s[b - 1])) b--;
+    return s.substr(a, b - a);
+}
+
+static std::string np_native_lower(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        unsigned char u = (unsigned char)c;
+        if (u >= 'A' && u <= 'Z') c = (char)(u + 32);
+    }
+    return out;
+}
+
+static std::string np_native_strip_ansi(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0, n = in.size();
+    while (i < n) {
+        if (in[i] == '\x1b' && i + 1 < n && in[i + 1] == '[') {
+            size_t j = i + 2;
+            while (j < n) {
+                unsigned char c = (unsigned char)in[j];
+                if ((c >= '0' && c <= '9') || c == ';' || c == '?') j++;
+                else break;
+            }
+            if (j < n && ((in[j] >= 'A' && in[j] <= 'Z') || (in[j] >= 'a' && in[j] <= 'z'))) {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+        i++;
+    }
+    return out;
+}
+
+EXPORT char* np_strip_ansi(const char* text, int* out_len) {
+    std::string s = np_native_strip_ansi(text ? std::string(text) : std::string());
+    return dup_string(s, out_len);
+}
+
+static bool np_native_digits_int(const std::string& digits, long long& out) {
+    if (digits.empty()) return false;
+    long long v = 0;
+    for (char c : digits) {
+        if (c < '0' || c > '9') return false;
+        if (v < 900000000000000000LL) v = v * 10 + (c - '0');
+    }
+    out = v;
+    return true;
+}
+
+static bool np_native_parse_diag_line(const std::string& line, std::string& file,
+                                      long long& src_line, bool& has_col, long long& src_col,
+                                      std::string& level, std::string& msg) {
+    size_t n = line.size();
+    for (size_t c = 1; c < n; c++) {
+        if (line[c] != ':') continue;
+        size_t p = c + 1;
+        if (p >= n || line[p] < '0' || line[p] > '9') continue;
+        size_t ls = p;
+        while (p < n && line[p] >= '0' && line[p] <= '9') p++;
+        std::string ldigits = line.substr(ls, p - ls);
+        if (p >= n || line[p] != ':') continue;
+        p++;
+        bool hc = false;
+        std::string cdigits;
+        if (p < n && line[p] >= '0' && line[p] <= '9') {
+            size_t cs = p;
+            while (p < n && line[p] >= '0' && line[p] <= '9') p++;
+            if (p >= n || line[p] != ':') continue;
+            hc = true;
+            cdigits = line.substr(cs, p - cs);
+            p++;
+        }
+        size_t ws = p;
+        while (ws < n && np_native_space((unsigned char)line[ws])) ws++;
+        std::string lvl;
+        size_t lvl_len = 0;
+        if (line.compare(ws, 12, "fatal error:") == 0) { lvl = "fatal error"; lvl_len = 12; }
+        else if (line.compare(ws, 6, "error:") == 0) { lvl = "error"; lvl_len = 6; }
+        else if (line.compare(ws, 8, "warning:") == 0) { lvl = "warning"; lvl_len = 8; }
+        else if (line.compare(ws, 5, "note:") == 0) { lvl = "note"; lvl_len = 5; }
+        else continue;
+        long long lv = 0, cv = 1;
+        if (!np_native_digits_int(ldigits, lv)) continue;
+        if (hc && !np_native_digits_int(cdigits, cv)) continue;
+        size_t mp = ws + lvl_len;
+        while (mp < n && np_native_space((unsigned char)line[mp])) mp++;
+        file = line.substr(0, c);
+        src_line = lv < 1 ? 1 : lv;
+        has_col = hc;
+        src_col = cv < 1 ? 1 : cv;
+        level = lvl;
+        msg = line.substr(mp);
+        return true;
+    }
+    return false;
+}
+
+static std::string np_native_norm_path(const std::string& raw_path, const std::string& base_dir) {
+    std::string raw = np_native_trim(raw_path);
+    size_t a = 0, b = raw.size();
+    while (a < b && raw[a] == '"') a++;
+    while (b > a && raw[b - 1] == '"') b--;
+    raw = raw.substr(a, b - a);
+    if (raw.empty()) return "";
+    std::error_code ec;
+    fs::path p = np_folder_from_utf8(raw);
+    fs::path norm;
+    if (p.is_absolute() || base_dir.empty()) norm = p.lexically_normal();
+    else norm = (np_folder_from_utf8(base_dir) / p).lexically_normal();
+    norm.make_preferred();
+    return np_folder_to_utf8(norm);
+}
+
+static std::string np_native_display_path(const std::string& abs_utf8, const std::string& base_dir) {
+    if (abs_utf8.empty()) return "";
+    if (base_dir.empty()) return abs_utf8;
+    std::error_code ec;
+    fs::path ap = np_folder_from_utf8(abs_utf8);
+    fs::path ab = np_folder_from_utf8(base_dir);
+    fs::path ap_abs = fs::absolute(ap, ec);
+    if (!ec) ap = ap_abs;
+    ec.clear();
+    fs::path ab_abs = fs::absolute(ab, ec);
+    if (!ec) ab = ab_abs;
+    fs::path ap_norm = ap.lexically_normal();
+    ap_norm.make_preferred();
+    fs::path ab_norm = ab.lexically_normal();
+    ab_norm.make_preferred();
+    fs::path rel = ap_norm.lexically_relative(ab_norm);
+    if (!rel.empty() && !rel.is_absolute()) {
+        rel.make_preferred();
+        std::string rs = np_folder_to_utf8(rel);
+        if (rs != ".." && rs.rfind("../", 0) != 0 && rs.rfind("..\\", 0) != 0) return rs;
+    }
+    return abs_utf8;
+}
+
+static bool np_native_diag_snippet(const std::string& line) {
+    size_t i = 0, n = line.size();
+    while (i < n && np_native_space((unsigned char)line[i])) i++;
+    while (i < n && line[i] >= '0' && line[i] <= '9') i++;
+    while (i < n && np_native_space((unsigned char)line[i])) i++;
+    return i < n && line[i] == '|';
+}
+
+static bool np_native_diag_context_file(const std::string& line) {
+    size_t pos = 0;
+    while (true) {
+        size_t colon = line.find(':', pos);
+        if (colon == std::string::npos) return false;
+        std::string tail = np_native_trim(line.substr(colon + 1));
+        if ((tail.rfind("In ", 0) == 0 || tail.rfind("At ", 0) == 0) && tail.size() > 3) return true;
+        pos = colon + 1;
+    }
+}
+
+static bool np_native_diag_context_line(const std::string& stripped) {
+    static const char* prefixes[] = {
+        "In file included from ", "from ", "In function ", "In member function ",
+        "In instantiation of "
+    };
+    for (const char* prefix : prefixes) {
+        size_t len = strlen(prefix);
+        if (stripped.size() > len && stripped.compare(0, len, prefix) == 0) return true;
+    }
+    return stripped == "At global scope:" || stripped == "At top level:";
+}
+
+static bool np_native_starts_word_boundary(const std::string& s, const std::string& prefix) {
+    if (s.size() < prefix.size()) return false;
+    if (s.compare(0, prefix.size(), prefix) != 0) return false;
+    if (s.size() == prefix.size()) return true;
+    unsigned char c = (unsigned char)s[prefix.size()];
+    return !(std::isalnum(c) || c == '_');
+}
+
+EXPORT char* np_parse_diagnostics(const char* text, const char* base_dir, int* out_len) {
+    std::string raw = text ? std::string(text) : std::string();
+    std::string base = base_dir ? std::string(base_dir) : std::string();
+    std::string clean = np_native_strip_ansi(raw);
+    std::vector<std::string> lines;
+    size_t start = 0, i = 0, n = clean.size();
+    while (i <= n) {
+        if (i == n || clean[i] == '\n' || clean[i] == '\r') {
+            lines.push_back(clean.substr(start, i - start));
+            if (i < n && clean[i] == '\r' && i + 1 < n && clean[i + 1] == '\n') i++;
+            start = i + 1;
+        }
+        i++;
+    }
+    std::string json = "[";
+    bool first = true;
+    for (const std::string& rawline : lines) {
+        std::string line = np_native_rtrim(rawline);
+        std::string stripped = np_native_trim(line);
+        if (stripped.empty()) continue;
+        std::string file, level, msg;
+        long long src_line = 0, src_col = 0;
+        bool has_col = false;
+        if (np_native_parse_diag_line(line, file, src_line, has_col, src_col, level, msg)) {
+            std::string abs_path = np_native_norm_path(file, base);
+            std::string disp_file = np_native_display_path(abs_path, base);
+            std::string tag, label;
+            if (level == "error" || level == "fatal error") { tag = "diag_error"; label = "Error"; }
+            else if (level == "warning") { tag = "diag_warning"; label = "Warning"; }
+            else { tag = "diag_note"; label = "Note"; }
+            std::string message = "[" + label + "] " + np_native_trim(msg);
+            if (!first) json += ",";
+            first = false;
+            json += "{\"message\":\"" + np_json_escape(message) +
+                    "\",\"tag\":\"" + tag +
+                    "\",\"line\":\"" + std::to_string(src_line) +
+                    "\",\"col\":\"" + (has_col ? std::to_string(src_col) : std::string()) +
+                    "\",\"file\":\"" + np_json_escape(disp_file) +
+                    "\",\"abs_path\":\"" + np_json_escape(abs_path) +
+                    "\",\"src_line\":" + std::to_string(src_line) +
+                    ",\"src_col\":" + std::to_string(src_col) + "}";
+            continue;
+        }
+        if (np_native_diag_snippet(line)) continue;
+        bool special_only = !stripped.empty();
+        for (char c : stripped) {
+            if (c != '|' && c != '^' && c != '~' && c != ';' && c != ' ' && c != '\t') { special_only = false; break; }
+        }
+        if (special_only) continue;
+        if (np_native_diag_context_file(line) || np_native_diag_context_line(stripped)) continue;
+        if (np_native_starts_word_boundary(stripped, "In file included from") ||
+            np_native_starts_word_boundary(stripped, "from")) continue;
+        if (stripped == "compilation terminated.") continue;
+        std::string lower = np_native_lower(stripped);
+        if (lower.find("error") != std::string::npos ||
+            lower.find("undefined reference") != std::string::npos ||
+            lower.find("ld returned") != std::string::npos ||
+            lower.find("cannot find") != std::string::npos ||
+            lower.find("no such file") != std::string::npos) {
+            if (!first) json += ",";
+            first = false;
+            json += "{\"message\":\"" + np_json_escape(stripped) +
+                    "\",\"tag\":\"diag_error\",\"line\":\"\",\"col\":\"\",\"file\":\"\",\"abs_path\":\"\",\"src_line\":0,\"src_col\":0}";
+        }
+    }
+    json += "]";
+    return dup_string(json, out_len);
+}
+
+static bool np_native_ident_start(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static bool np_native_ident_char(unsigned char c) {
+    return np_native_ident_start(c) || (c >= '0' && c <= '9') || c >= 0x80;
+}
+
+static bool np_native_path_at_end(const std::string& s, std::string& compact) {
+    size_t n = s.size();
+    while (n > 0 && np_native_space((unsigned char)s[n - 1])) n--;
+    for (size_t i = 0; i < n; i++) {
+        if (!np_native_ident_start((unsigned char)s[i])) continue;
+        size_t p = i + 1;
+        while (p < n && np_native_ident_char((unsigned char)s[p])) p++;
+        std::string cand(s, i, p - i);
+        while (true) {
+            size_t q = p;
+            while (q < n && np_native_space((unsigned char)s[q])) q++;
+            size_t seplen = 0;
+            if (q + 1 < n && ((s[q] == ':' && s[q + 1] == ':') || (s[q] == '-' && s[q + 1] == '>'))) seplen = 2;
+            else if (q < n && s[q] == '.') seplen = 1;
+            else break;
+            size_t r = q + seplen;
+            while (r < n && np_native_space((unsigned char)s[r])) r++;
+            if (r >= n || !np_native_ident_start((unsigned char)s[r])) break;
+            cand.append(s, q, seplen);
+            size_t id_start = r;
+            p = r + 1;
+            while (p < n && np_native_ident_char((unsigned char)s[p])) p++;
+            cand.append(s, id_start, p - id_start);
+        }
+        size_t tail = p;
+        while (tail < n && np_native_space((unsigned char)s[tail])) tail++;
+        if (tail == n) {
+            compact = cand;
+            return true;
+        }
+    }
+    return false;
+}
+
+EXPORT char* np_call_context(const char* before, int* out_arg_index) {
+    if (out_arg_index) *out_arg_index = 0;
+    if (!before) return nullptr;
+    std::string s(before);
+    struct Frame { size_t open_pos; int arg; };
+    std::vector<Frame> stack;
+    char quote = 0;
+    bool esc = false;
+    for (size_t i = 0; i < s.size(); i++) {
+        char ch = s[i];
+        if (quote) {
+            if (esc) esc = false;
+            else if (ch == '\\') esc = true;
+            else if (ch == quote) quote = 0;
+            continue;
+        }
+        if (ch == '"' || ch == '\'' || ch == '`') quote = ch;
+        else if (ch == '(') stack.push_back({i, 0});
+        else if (ch == ',') { if (!stack.empty()) stack.back().arg++; }
+        else if (ch == ')') { if (!stack.empty()) stack.pop_back(); }
+    }
+    if (stack.empty()) return nullptr;
+    std::string prefix = s.substr(0, stack.back().open_pos);
+    std::string callee;
+    if (!np_native_path_at_end(prefix, callee)) return nullptr;
+    if (out_arg_index) *out_arg_index = stack.back().arg;
+    return dup_string(callee, nullptr);
+}
+
+EXPORT char* np_word_path_before(const char* before) {
+    if (!before) return nullptr;
+    std::string out;
+    if (!np_native_path_at_end(std::string(before), out)) return nullptr;
+    return dup_string(out, nullptr);
+}
+
+EXPORT char* np_identifier_prefix_before(const char* before) {
+    if (!before) return dup_string("", nullptr);
+    std::string s(before);
+    size_t p = s.size();
+    while (p > 0) {
+        unsigned char c = (unsigned char)s[p - 1];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c >= 0x80) p--;
+        else break;
+    }
+    return dup_string(s.substr(p), nullptr);
+}
+
+static bool np_native_path_delim(unsigned char c) {
+    if (np_native_space(c)) return true;
+    switch (c) {
+        case ',': case ';': case '=': case '<': case '>':
+        case '(': case ')': case '[': case ']': case '{': case '}':
+        case '"': case '\'': case '`':
+            return true;
+        default:
+            return false;
+    }
+}
+
+EXPORT char* np_path_token_before(const char* before) {
+    if (!before) return dup_string("", nullptr);
+    std::string s(before);
+    size_t nl = s.rfind('\n');
+    if (nl != std::string::npos) s = s.substr(nl + 1);
+    if (s.empty()) return dup_string("", nullptr);
+    char quote = 0;
+    int quote_pos = -1;
+    for (size_t i = 0; i < s.size(); i++) {
+        char ch = s[i];
+        if ((ch == '"' || ch == '\'' || ch == '`') && (i == 0 || s[i - 1] != '\\')) {
+            if (!quote) { quote = ch; quote_pos = (int)i; }
+            else if (ch == quote) { quote = 0; quote_pos = -1; }
+        }
+    }
+    if (quote && quote_pos >= 0) return dup_string(s.substr((size_t)quote_pos + 1), nullptr);
+    size_t cut = 0;
+    for (size_t i = s.size(); i > 0; i--) {
+        unsigned char ch = (unsigned char)s[i - 1];
+        if (np_native_path_delim(ch)) { cut = i; break; }
+    }
+    return dup_string(s.substr(cut), nullptr);
+}
+
+static size_t np_native_utf8_count(const std::string& s) {
+    size_t c = 0;
+    for (unsigned char ch : s) if ((ch & 0xC0) != 0x80) c++;
+    return c;
+}
+
+EXPORT int np_is_path_token(const char* token) {
+    if (!token || !*token) return 0;
+    std::string t(token);
+    if (np_native_utf8_count(t) > 300) return 0;
+    if (t.find("://") != std::string::npos) return 0;
+    if (t.find('\\') != std::string::npos || t.find('/') != std::string::npos) return 1;
+    if (t.size() >= 2 && ((t[0] >= 'A' && t[0] <= 'Z') || (t[0] >= 'a' && t[0] <= 'z')) && t[1] == ':') return 1;
+    return 0;
+}
+
+static fs::path np_native_abs_input_dir(const std::string& norm_dir, const std::string& base_dir) {
+    fs::path dir = np_folder_from_utf8(norm_dir);
+    if (!dir.is_absolute()) {
+        if (!norm_dir.empty() && (norm_dir[0] == '\\' || norm_dir[0] == '/')) {
+            std::error_code ec;
+            fs::path root = fs::current_path(ec).root_path();
+            dir = root / dir.relative_path();
+            return dir;
+        }
+        fs::path base = base_dir.empty() ? fs::current_path() : np_folder_from_utf8(base_dir);
+        dir = base / dir;
+    }
+    return dir;
+}
+
+struct NpPathCandidate {
+    bool is_dir;
+    std::string name;
+};
+
+EXPORT char* np_path_complete(const char* token, const char* base_dir, int max_results, int* out_len) {
+    if (out_len) *out_len = 0;
+    if (!token || !np_is_path_token(token)) return dup_string("[]", out_len);
+    std::string tok(token);
+    size_t slash = tok.rfind('\\');
+    size_t fslash = tok.rfind('/');
+    if (fslash != std::string::npos && (slash == std::string::npos || fslash > slash)) slash = fslash;
+    if (slash == std::string::npos) return dup_string("[]", out_len);
+    std::string raw_dir = tok.substr(0, slash + 1);
+    std::string prefix = tok.substr(slash + 1);
+    char sep = '\\';
+    if (raw_dir.find('\\') != std::string::npos) sep = '\\';
+    else if (raw_dir.find('/') != std::string::npos) sep = '/';
+    std::string norm_dir = raw_dir;
+    for (char& c : norm_dir) {
+        if (c == '\\' || c == '/') c = sep;
+    }
+    if (!norm_dir.empty() && norm_dir[0] == '~' &&
+        (norm_dir.size() == 1 || norm_dir[1] == sep)) {
+        const char* home = std::getenv("USERPROFILE");
+        if (!home) home = std::getenv("HOME");
+        if (home && *home) {
+            std::string hs(home);
+            for (char& c : hs) if (c == '\\' || c == '/') c = sep;
+            norm_dir = hs + (norm_dir.size() > 1 ? norm_dir.substr(1) : std::string());
+        }
+    }
+    fs::path dir = np_native_abs_input_dir(norm_dir, base_dir ? std::string(base_dir) : std::string());
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return dup_string("[]", out_len);
+    bool case_insensitive = true;
+    std::string low_prefix = np_native_lower(prefix);
+    std::vector<NpPathCandidate> entries;
+    fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+    fs::directory_iterator end;
+    if (ec) return dup_string("[]", out_len);
+    for (; it != end; it.increment(ec)) {
+        if (ec) { ec.clear(); continue; }
+        const fs::directory_entry& de = *it;
+        std::string name = np_folder_to_utf8(de.path().filename());
+        if (name.empty()) continue;
+        if (!prefix.empty()) {
+            std::string low_name = np_native_lower(name);
+            if (case_insensitive) {
+                if (low_name.size() < low_prefix.size() || low_name.compare(0, low_prefix.size(), low_prefix) != 0) continue;
+            } else {
+                if (name.size() < prefix.size() || name.compare(0, prefix.size(), prefix) != 0) continue;
+            }
+        }
+        entries.push_back({np_folder_is_directory(de), name});
+    }
+    std::sort(entries.begin(), entries.end(), [](const NpPathCandidate& a, const NpPathCandidate& b) {
+        if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
+        std::string la = np_native_lower(a.name);
+        std::string lb = np_native_lower(b.name);
+        if (la != lb) return la < lb;
+        return a.name < b.name;
+    });
+    int limit = max_results > 0 ? max_results : 80;
+    std::string json = "[";
+    int count = 0;
+    for (const NpPathCandidate& e : entries) {
+        if (count >= limit) break;
+        std::string cand = norm_dir + e.name + (e.is_dir ? std::string(1, sep) : std::string());
+        if (tok.find('/') != std::string::npos && tok.find('\\') == std::string::npos) {
+            for (char& c : cand) if (c == '\\') c = '/';
+        }
+        if (count) json += ",";
+        json += "\"" + np_json_escape(cand) + "\"";
+        count++;
+    }
+    json += "]";
+    return dup_string(json, out_len);
+}
+
+EXPORT char* np_split_args(const char* text, int* out_len) {
+    std::string raw = text ? std::string(text) : std::string();
+    raw = np_native_trim(raw);
+    if (raw.empty()) return dup_string("[]", out_len);
+    std::vector<std::string> tokens;
+    std::string cur;
+    char quote = 0;
+    bool in_token = false;
+    for (char c : raw) {
+        if (quote) {
+            cur.push_back(c);
+            if (c == quote) quote = 0;
+            in_token = true;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            cur.push_back(c);
+            in_token = true;
+        } else if (np_native_space((unsigned char)c)) {
+            if (in_token) {
+                tokens.push_back(cur);
+                cur.clear();
+                in_token = false;
+            }
+        } else {
+            cur.push_back(c);
+            in_token = true;
+        }
+    }
+    if (quote) {
+        tokens.clear();
+        cur.clear();
+        in_token = false;
+        for (char c : raw) {
+            if (np_native_space((unsigned char)c)) {
+                if (in_token) {
+                    tokens.push_back(cur);
+                    cur.clear();
+                    in_token = false;
+                }
+            } else {
+                cur.push_back(c);
+                in_token = true;
+            }
+        }
+    }
+    if (in_token && !cur.empty()) tokens.push_back(cur);
+    std::string json = "[";
+    bool first = true;
+    for (std::string tok : tokens) {
+        if (tok.size() >= 2 && tok.front() == tok.back() &&
+            (tok.front() == '"' || tok.front() == '\'')) {
+            tok = tok.substr(1, tok.size() - 2);
+        }
+        if (tok.empty()) continue;
+        if (!first) json += ",";
+        first = false;
+        json += "\"" + np_json_escape(tok) + "\"";
+    }
+    json += "]";
+    return dup_string(json, out_len);
+}
+
+EXPORT char* np_toggle_comment_prefix(const char* text, const char* prefix, int* out_len) {
+    std::string src = text ? std::string(text) : std::string();
+    std::string pre = prefix ? std::string(prefix) : std::string();
+    if (src.empty() || pre.empty()) return dup_string(src, out_len);
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (true) {
+        size_t nl = src.find('\n', start);
+        if (nl == std::string::npos) {
+            lines.push_back(src.substr(start));
+            break;
+        }
+        lines.push_back(src.substr(start, nl - start));
+        start = nl + 1;
+    }
+    struct LineInfo { size_t indent; bool blank; std::string rest; };
+    std::vector<LineInfo> info;
+    bool any_nonblank = false;
+    bool all_commented = true;
+    size_t min_indent = std::string::npos;
+    for (const std::string& ln : lines) {
+        std::string body = np_native_trim(ln);
+        bool blank = body.empty();
+        size_t i = 0;
+        while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) i++;
+        LineInfo li;
+        li.blank = blank;
+        li.indent = i;
+        li.rest = ln.substr(i);
+        if (!blank) {
+            any_nonblank = true;
+            if (min_indent == std::string::npos || i < min_indent) min_indent = i;
+            if (li.rest.compare(0, pre.size(), pre) != 0) all_commented = false;
+        }
+        info.push_back(li);
+    }
+    if (!any_nonblank) return dup_string(src, out_len);
+    std::string out;
+    for (size_t idx = 0; idx < lines.size(); idx++) {
+        if (idx) out.push_back('\n');
+        const std::string& ln = lines[idx];
+        const LineInfo& li = info[idx];
+        if (li.blank) {
+            out += ln;
+            continue;
+        }
+        if (all_commented) {
+            if (li.rest.compare(0, pre.size(), pre) == 0) {
+                std::string rest = li.rest.substr(pre.size());
+                if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+                out.append(ln, 0, li.indent);
+                out += rest;
+            } else {
+                out += ln;
+            }
+        } else {
+            size_t ind = min_indent == std::string::npos ? 0 : min_indent;
+            out.append(ln, 0, ind);
+            out += pre;
+            out.push_back(' ');
+            out.append(ln, ind, std::string::npos);
+        }
+    }
+    return dup_string(out, out_len);
+}
+
+EXPORT char* np_toggle_block_markers(const char* text, const char* start_marker, const char* end_marker, int* out_len) {
+    std::string src = text ? std::string(text) : std::string();
+    std::string sm = start_marker ? std::string(start_marker) : std::string();
+    std::string em = end_marker ? std::string(end_marker) : std::string();
+    if (src.empty() || sm.empty() || em.empty()) return dup_string(src, out_len);
+    size_t lead = 0, end = src.size();
+    while (lead < end && np_native_space((unsigned char)src[lead])) lead++;
+    while (end > lead && np_native_space((unsigned char)src[end - 1])) end--;
+    std::string core = src.substr(lead, end - lead);
+    std::string new_core;
+    if (core.size() >= sm.size() + em.size() &&
+        core.compare(0, sm.size(), sm) == 0 &&
+        core.compare(core.size() - em.size(), em.size(), em) == 0) {
+        std::string inner = core.substr(sm.size(), core.size() - sm.size() - em.size());
+        if (inner.size() >= 2 && inner.front() == ' ' && inner.back() == ' ') {
+            inner = inner.substr(1, inner.size() - 2);
+        }
+        new_core = inner;
+    } else {
+        new_core = sm + " " + core + " " + em;
+    }
+    std::string out = src.substr(0, lead) + new_core + src.substr(end);
+    return dup_string(out, out_len);
+}
+
+EXPORT char* np_comment_markers(const char* lang, int* out_len) {
+    if (out_len) *out_len = 0;
+    std::string l = lang ? std::string(lang) : std::string();
+    for (char& ch : l) {
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    }
+    const char* line = nullptr;
+    const char* block_start = nullptr;
+    const char* block_end = nullptr;
+    if (l == "cpp" || l == "c" || l == "java" || l == "javascript" || l == "typescript" ||
+        l == "csharp" || l == "go" || l == "rust" || l == "swift" || l == "kotlin" ||
+        l == "scala" || l == "groovy" || l == "php") {
+        line = "//"; block_start = "/*"; block_end = "*/";
+    } else if (l == "sql") {
+        line = "--"; block_start = "/*"; block_end = "*/";
+    } else if (l == "lua") {
+        line = "--"; block_start = "--[["; block_end = "]]";
+    } else if (l == "python" || l == "ruby" || l == "perl" || l == "r" || l == "bash" ||
+               l == "powershell" || l == "yaml" || l == "toml" || l == "ini") {
+        line = "#";
+    } else if (l == "batch") {
+        line = "REM";
+    } else if (l == "html" || l == "xml" || l == "markdown") {
+        block_start = "<!--"; block_end = "-->";
+    } else if (l == "css") {
+        block_start = "/*"; block_end = "*/";
+    } else {
+        return nullptr;
+    }
+    std::string out = "{\"line\":";
+    out += line ? "\"" + std::string(line) + "\"" : "null";
+    out += ",\"block_start\":";
+    out += block_start ? "\"" + std::string(block_start) + "\"" : "null";
+    out += ",\"block_end\":";
+    out += block_end ? "\"" + std::string(block_end) + "\"" : "null";
+    out += "}";
+    return dup_string(out, out_len);
+}
+
+static NpJsonValue* npj_new(NpJsonValue::Type t) {
+    NpJsonValue* v = new NpJsonValue();
+    v->type = t;
+    return v;
+}
+
+static NpJsonValue* npj_clone(const NpJsonValue& src) {
+    NpJsonValue* v = new NpJsonValue();
+    v->type = src.type;
+    v->b = src.b;
+    v->is_int = src.is_int;
+    v->i64 = src.i64;
+    v->num = src.num;
+    v->str = src.str;
+    v->arr.reserve(src.arr.size());
+    for (const auto& it : src.arr) {
+        NpJsonValue* c = npj_clone(it);
+        v->arr.push_back(std::move(*c));
+        delete c;
+    }
+    v->keys = src.keys;
+    for (const auto& k : src.keys) {
+        auto it = src.obj.find(k);
+        if (it != src.obj.end()) {
+            NpJsonValue* c = npj_clone(it->second);
+            v->obj[k] = std::move(*c);
+            delete c;
+        }
+    }
+    return v;
+}
+
+static void npj_obj_set(NpJsonValue& obj, const std::string& key, NpJsonValue val) {
+    if (!obj.obj.count(key)) obj.keys.push_back(key);
+    obj.obj[key] = std::move(val);
+}
+
+static void npj_obj_set_ptr(NpJsonValue& obj, const std::string& key, const NpJsonValue* val) {
+    if (!val) return;
+    if (!obj.obj.count(key)) obj.keys.push_back(key);
+    obj.obj[key] = *npj_clone(*val);
+}
+
+static const NpJsonValue* npj_obj_get(const NpJsonValue* obj, const char* key) {
+    if (!obj || obj->type != NpJsonValue::J_OBJ) return nullptr;
+    auto it = obj->obj.find(key);
+    return it == obj->obj.end() ? nullptr : &it->second;
+}
+
+static std::string npj_to_str(const NpJsonValue* v) {
+    if (!v) return "";
+    if (v->type == NpJsonValue::J_STR) return v->str;
+    if (v->type == NpJsonValue::J_BOOL) return v->b ? "True" : "False";
+    if (v->type == NpJsonValue::J_NULL) return "None";
+    if (v->type == NpJsonValue::J_NUM) {
+        if (v->is_int) return std::to_string(v->i64);
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.17g", v->num);
+        return buf;
+    }
+    return "";
+}
+
+static bool npj_truthy(const NpJsonValue* v) {
+    if (!v) return false;
+    if (v->type == NpJsonValue::J_NULL) return false;
+    if (v->type == NpJsonValue::J_BOOL) return v->b;
+    if (v->type == NpJsonValue::J_NUM) return v->is_int ? v->i64 != 0 : v->num != 0.0;
+    if (v->type == NpJsonValue::J_STR) return !v->str.empty();
+    if (v->type == NpJsonValue::J_ARR) return !v->arr.empty();
+    if (v->type == NpJsonValue::J_OBJ) return !v->keys.empty();
+    return false;
+}
+
+static std::string npj_ascii_lower(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return s;
+}
+
+static std::string npj_trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') a++;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') b--;
+    return s.substr(a, b - a);
+}
+
+static void npj_escape_into(const std::string& s, std::string& out) {
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else out.push_back((char)c);
+        }
+    }
+}
+
+static void npj_indent(std::string& out, int indent, int depth) {
+    if (indent >= 0) {
+        out.push_back('\n');
+        out.append((size_t)depth * (size_t)indent, ' ');
+    }
+}
+
+static void npj_dump_into(const NpJsonValue& v, std::string& out, int indent, int depth) {
+    switch (v.type) {
+        case NpJsonValue::J_NULL: out += "null"; break;
+        case NpJsonValue::J_BOOL: out += v.b ? "true" : "false"; break;
+        case NpJsonValue::J_NUM:
+            if (v.is_int) out += std::to_string(v.i64);
+            else if (!std::isfinite(v.num)) out += "null";
+            else {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "%.17g", v.num);
+                std::string ns = buf;
+                if (ns.find_first_of(".eE") == std::string::npos) ns += ".0";
+                out += ns;
+            }
+            break;
+        case NpJsonValue::J_STR:
+            out.push_back('"');
+            npj_escape_into(v.str, out);
+            out.push_back('"');
+            break;
+        case NpJsonValue::J_ARR: {
+            if (v.arr.empty()) { out += "[]"; break; }
+            out.push_back('[');
+            for (size_t i = 0; i < v.arr.size(); i++) {
+                if (i) out.push_back(',');
+                npj_indent(out, indent, depth + 1);
+                npj_dump_into(v.arr[i], out, indent, depth + 1);
+            }
+            npj_indent(out, indent, depth);
+            out.push_back(']');
+            break;
+        }
+        case NpJsonValue::J_OBJ: {
+            if (v.keys.empty()) { out += "{}"; break; }
+            out.push_back('{');
+            bool first = true;
+            for (const auto& k : v.keys) {
+                auto it = v.obj.find(k);
+                if (it == v.obj.end()) continue;
+                if (!first) out.push_back(',');
+                first = false;
+                npj_indent(out, indent, depth + 1);
+                out.push_back('"');
+                npj_escape_into(k, out);
+                out.push_back('"');
+                out.push_back(':');
+                if (indent >= 0) out.push_back(' ');
+                npj_dump_into(it->second, out, indent, depth + 1);
+            }
+            npj_indent(out, indent, depth);
+            out.push_back('}');
+            break;
+        }
+    }
+}
+
+static std::string npj_dump(const NpJsonValue& v, int indent) {
+    std::string out;
+    npj_dump_into(v, out, indent, 0);
+    return out;
+}
+
+static bool npj_parse_doc(const std::string& text, NpJsonValue& out) {
+    size_t i = 0;
+    if (text.size() >= 3 && (unsigned char)text[0] == 0xEF &&
+        (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF) i = 3;
+    if (!np_json_parse_value(text, i, out)) return false;
+    np_json_skip_ws(text, i);
+    return i == text.size();
+}
+
+EXPORT void* np_json_parse(const char* text, int len, int* ok) {
+    if (ok) *ok = 0;
+    if (!text || len < 0) return nullptr;
+    std::string src(text, (size_t)len);
+    NpJsonValue* v = new NpJsonValue();
+    if (!npj_parse_doc(src, *v)) {
+        delete v;
+        return nullptr;
+    }
+    if (ok) *ok = 1;
+    return v;
+}
+
+EXPORT void* np_json_new_null() { return npj_new(NpJsonValue::J_NULL); }
+
+EXPORT void* np_json_new_bool(int value) {
+    NpJsonValue* v = npj_new(NpJsonValue::J_BOOL);
+    v->b = value != 0;
+    return v;
+}
+
+EXPORT void* np_json_new_int(long long value) {
+    NpJsonValue* v = npj_new(NpJsonValue::J_NUM);
+    v->is_int = true;
+    v->i64 = value;
+    v->num = (double)value;
+    return v;
+}
+
+EXPORT void* np_json_new_double(double value) {
+    NpJsonValue* v = npj_new(NpJsonValue::J_NUM);
+    v->num = value;
+    return v;
+}
+
+EXPORT void* np_json_new_string(const char* s, int len) {
+    NpJsonValue* v = npj_new(NpJsonValue::J_STR);
+    if (s && len > 0) v->str.assign(s, (size_t)len);
+    return v;
+}
+
+EXPORT void* np_json_new_array() { return npj_new(NpJsonValue::J_ARR); }
+EXPORT void* np_json_new_object() { return npj_new(NpJsonValue::J_OBJ); }
+
+EXPORT void np_json_destroy(void* handle) {
+    delete (NpJsonValue*)handle;
+}
+
+EXPORT void* np_json_clone(void* handle) {
+    if (!handle) return nullptr;
+    return npj_clone(*(NpJsonValue*)handle);
+}
+
+EXPORT char* np_json_dump(void* handle, int indent, int* out_len) {
+    if (!handle) return dup_string("", out_len);
+    return dup_string(npj_dump(*(NpJsonValue*)handle, indent), out_len);
+}
+
+EXPORT int np_json_type(void* handle) {
+    if (!handle) return -1;
+    return (int)((NpJsonValue*)handle)->type;
+}
+
+EXPORT int np_json_bool(void* handle) {
+    if (!handle) return 0;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type == NpJsonValue::J_BOOL) return v->b ? 1 : 0;
+    if (v->type == NpJsonValue::J_NUM) return (v->is_int ? v->i64 != 0 : v->num != 0.0) ? 1 : 0;
+    if (v->type == NpJsonValue::J_STR && !v->str.empty()) return 1;
+    return 0;
+}
+
+EXPORT long long np_json_int(void* handle) {
+    if (!handle) return 0;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type != NpJsonValue::J_NUM) return 0;
+    return v->is_int ? v->i64 : (long long)v->num;
+}
+
+EXPORT double np_json_number(void* handle) {
+    if (!handle) return 0.0;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type != NpJsonValue::J_NUM) return 0.0;
+    return v->is_int ? (double)v->i64 : v->num;
+}
+
+EXPORT int np_json_is_int(void* handle) {
+    if (!handle) return 0;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    return (v->type == NpJsonValue::J_NUM && v->is_int) ? 1 : 0;
+}
+
+EXPORT char* np_json_get_string(void* handle, int* out_len) {
+    if (!handle) return dup_string("", out_len);
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type != NpJsonValue::J_STR) return dup_string("", out_len);
+    return dup_string(v->str, out_len);
+}
+
+EXPORT int np_json_len(void* handle) {
+    if (!handle) return -1;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type == NpJsonValue::J_ARR) return (int)v->arr.size();
+    if (v->type == NpJsonValue::J_OBJ) return (int)v->keys.size();
+    return -1;
+}
+
+EXPORT const char* np_json_key_at(void* handle, int index) {
+    if (!handle) return nullptr;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type != NpJsonValue::J_OBJ || index < 0 || (size_t)index >= v->keys.size()) return nullptr;
+    return v->keys[(size_t)index].c_str();
+}
+
+EXPORT void* np_json_child_at(void* handle, int index) {
+    if (!handle) return nullptr;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type == NpJsonValue::J_ARR) {
+        if (index < 0 || (size_t)index >= v->arr.size()) return nullptr;
+        return &v->arr[(size_t)index];
+    }
+    if (v->type == NpJsonValue::J_OBJ) {
+        if (index < 0 || (size_t)index >= v->keys.size()) return nullptr;
+        auto it = v->obj.find(v->keys[(size_t)index]);
+        return it == v->obj.end() ? nullptr : &it->second;
+    }
+    return nullptr;
+}
+
+EXPORT void* np_json_get(void* handle, const char* key) {
+    if (!handle || !key) return nullptr;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type != NpJsonValue::J_OBJ) return nullptr;
+    auto it = v->obj.find(key);
+    return it == v->obj.end() ? nullptr : &it->second;
+}
+
+EXPORT int np_json_set(void* handle, const char* key, void* child) {
+    if (!handle || !key || !child) return 0;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type != NpJsonValue::J_OBJ) return 0;
+    NpJsonValue* c = (NpJsonValue*)child;
+    if (!v->obj.count(key)) v->keys.push_back(key);
+    v->obj[std::string(key)] = std::move(*c);
+    delete c;
+    return 1;
+}
+
+EXPORT int np_json_push(void* handle, void* child) {
+    if (!handle || !child) return 0;
+    NpJsonValue* v = (NpJsonValue*)handle;
+    if (v->type != NpJsonValue::J_ARR) return 0;
+    NpJsonValue* c = (NpJsonValue*)child;
+    v->arr.push_back(std::move(*c));
+    delete c;
+    return 1;
+}
+
+static bool npj_read_file_bytes(const std::string& path, std::string& out) {
+    try {
+        fs::path p = fs::u8path(path);
+        if (!fs::is_regular_file(p)) return false;
+        std::ifstream f(p, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        std::streamsize size = f.tellg();
+        if (size < 0) return false;
+        f.seekg(0, std::ios::beg);
+        out.resize((size_t)size);
+        if (size > 0 && !f.read(&out[0], size)) return false;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool npj_write_atomic_bytes(const std::string& path, const std::string& data) {
+    try {
+        fs::path p = fs::u8path(path);
+        if (p.has_parent_path()) {
+            std::error_code ec;
+            fs::create_directories(p.parent_path(), ec);
+        }
+        static volatile LONG64 tmp_counter = 0;
+        LONG64 c = InterlockedIncrement64(&tmp_counter);
+        std::wstring tmp = p.wstring() + L".tmp." + std::to_wstring((unsigned long long)GetCurrentProcessId()) + L"." + std::to_wstring((unsigned long long)c);
+        {
+            std::ofstream f(fs::path(tmp), std::ios::binary | std::ios::trunc);
+            if (!f) return false;
+            if (!data.empty()) f.write(data.data(), (std::streamsize)data.size());
+            if (!f) { f.close(); DeleteFileW(tmp.c_str()); return false; }
+        }
+        if (!MoveFileExW(tmp.c_str(), p.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+EXPORT char* np_fs_read_all(const char* path, int* out_len) {
+    if (out_len) *out_len = 0;
+    if (!path) return nullptr;
+    std::string data;
+    if (!npj_read_file_bytes(path, data)) return nullptr;
+    return dup_string(data, out_len);
+}
+
+EXPORT int np_fs_write_atomic(const char* path, const char* data, int len) {
+    if (!path || len < 0) return 0;
+    std::string bytes;
+    if (data && len > 0) bytes.assign(data, (size_t)len);
+    return npj_write_atomic_bytes(path, bytes) ? 1 : 0;
+}
+
+EXPORT int np_fs_write_json_atomic(const char* path, void* doc, int indent) {
+    if (!path || !doc) return 0;
+    std::string text = npj_dump(*(NpJsonValue*)doc, indent);
+    return npj_write_atomic_bytes(path, text) ? 1 : 0;
+}
+
+EXPORT int np_fs_mkdirs(const char* path) {
+    if (!path) return 0;
+    try {
+        std::error_code ec;
+        fs::create_directories(fs::u8path(path), ec);
+        return ec ? 0 : 1;
+    } catch (...) { return 0; }
+}
+
+EXPORT void* np_json_load_file(const char* path, int* ok) {
+    if (ok) *ok = 0;
+    if (!path) return nullptr;
+    std::string data;
+    if (!npj_read_file_bytes(path, data)) return nullptr;
+    NpJsonValue* root = new NpJsonValue();
+    if (!npj_parse_doc(data, *root)) {
+        delete root;
+        return nullptr;
+    }
+    if (ok) *ok = 1;
+    return root;
+}
+
+EXPORT void* np_config_load(const char* path, void* defaults_doc, int* loaded) {
+    if (loaded) *loaded = 0;
+    if (!defaults_doc) return nullptr;
+    NpJsonValue* def = (NpJsonValue*)defaults_doc;
+    if (def->type != NpJsonValue::J_OBJ) return nullptr;
+    std::string data;
+    if (path && npj_read_file_bytes(path, data)) {
+        NpJsonValue* root = new NpJsonValue();
+        if (npj_parse_doc(data, *root) && root->type == NpJsonValue::J_OBJ) {
+            for (const auto& k : def->keys) {
+                if (!root->obj.count(k)) {
+                    auto it = def->obj.find(k);
+                    if (it != def->obj.end()) npj_obj_set_ptr(*root, k, &it->second);
+                }
+            }
+            if (loaded) *loaded = 1;
+            return root;
+        }
+        delete root;
+    }
+    return npj_clone(*def);
+}
+
+EXPORT int np_config_save(const char* path, void* doc) {
+    if (!path || !doc) return 0;
+    std::string text = npj_dump(*(NpJsonValue*)doc, 2);
+    return npj_write_atomic_bytes(path, text) ? 1 : 0;
+}
+
+static const char* NPJ_NAMED_COLORS[] = {
+    "aliceblue","antiquewhite","aqua","aquamarine","azure","beige","bisque","black","blanchedalmond",
+    "blue","blueviolet","brown","burlywood","cadetblue","chartreuse","chocolate","coral",
+    "cornflowerblue","cornsilk","crimson","cyan","darkblue","darkcyan","darkgoldenrod","darkgray",
+    "darkgreen","darkgrey","darkkhaki","darkmagenta","darkolivegreen","darkorange","darkorchid",
+    "darkred","darksalmon","darkseagreen","darkslateblue","darkslategray","darkslategrey",
+    "darkturquoise","darkviolet","deeppink","deepskyblue","dimgray","dimgrey","dodgerblue",
+    "firebrick","floralwhite","forestgreen","fuchsia","gainsboro","ghostwhite","gold","goldenrod",
+    "gray","green","greenyellow","grey","honeydew","hotpink","indianred","indigo","ivory","khaki",
+    "lavender","lavenderblush","lawngreen","lemonchiffon","lightblue","lightcoral","lightcyan",
+    "lightgoldenrodyellow","lightgray","lightgreen","lightgrey","lightpink","lightsalmon",
+    "lightseagreen","lightskyblue","lightslategray","lightslategrey","lightsteelblue",
+    "lightyellow","lime","limegreen","linen","magenta","maroon","mediumaquamarine","mediumblue",
+    "mediumorchid","mediumpurple","mediumseagreen","mediumslateblue","mediumspringgreen",
+    "mediumturquoise","mediumvioletred","midnightblue","mintcream","mistyrose","moccasin",
+    "navajowhite","navy","oldlace","olive","olivedrab","orange","orangered","orchid",
+    "palegoldenrod","palegreen","paleturquoise","palevioletred","papayawhip","peachpuff","peru",
+    "pink","plum","powderblue","purple","rebeccapurple","red","rosybrown","royalblue","saddlebrown",
+    "salmon","sandybrown","seagreen","seashell","sienna","silver","skyblue","slateblue","slategray",
+    "slategrey","snow","springgreen","steelblue","tan","teal","thistle","tomato","turquoise","violet",
+    "wheat","white","whitesmoke","yellow","yellowgreen"
+};
+
+static bool npj_color_valid(const std::string& raw) {
+    std::string v = npj_trim(raw);
+    if (v.empty()) return false;
+    if (v[0] == '#') {
+        std::string h = v.substr(1);
+        if (h.size() != 3 && h.size() != 4 && h.size() != 6 && h.size() != 8) return false;
+        for (char c : h) {
+            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        return true;
+    }
+    std::string name;
+    for (char c : v) if (c != ' ') name.push_back(c);
+    if (name.empty()) return false;
+    unsigned char c0 = (unsigned char)name[0];
+    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z'))) return false;
+    std::string low = npj_ascii_lower(name);
+    for (const char* n : NPJ_NAMED_COLORS) {
+        if (low == n) return true;
+    }
+    if (low.rfind("gray", 0) == 0 || low.rfind("grey", 0) == 0) {
+        std::string suf = low.substr(4);
+        if (suf.empty()) return false;
+        for (char c : suf) if (c < '0' || c > '9') return false;
+        try {
+            int n = std::stoi(suf);
+            return n >= 0 && n <= 100;
+        } catch (...) { return false; }
+    }
+    return false;
+}
+
+EXPORT int np_color_valid(const char* value) {
+    if (!value) return 0;
+    return npj_color_valid(std::string(value)) ? 1 : 0;
+}
+
+static NpJsonValue* npj_theme_parse_obj(const NpJsonValue& data, const std::string& base_dir,
+                                        const std::unordered_set<std::string>& allowed) {
+    if (data.type != NpJsonValue::J_OBJ) return nullptr;
+    std::string base = "both";
+    const NpJsonValue* vbase = npj_obj_get(&data, "base");
+    if (vbase) {
+        base = npj_ascii_lower(npj_to_str(vbase));
+        if (base != "light" && base != "dark" && base != "both") base = "both";
+    }
+    NpJsonValue* theme = npj_new(NpJsonValue::J_OBJ);
+    theme->keys = {"name", "mode", "light", "dark", "icon"};
+    const NpJsonValue* vname = npj_obj_get(&data, "name");
+    theme->obj["name"] = NpJsonValue();
+    theme->obj["name"].type = NpJsonValue::J_STR;
+    theme->obj["name"].str = vname ? npj_to_str(vname) : "Imported Theme";
+    theme->obj["mode"] = NpJsonValue();
+    theme->obj["mode"].type = NpJsonValue::J_STR;
+    theme->obj["mode"].str = base;
+    theme->obj["light"] = NpJsonValue();
+    theme->obj["light"].type = NpJsonValue::J_OBJ;
+    theme->obj["dark"] = NpJsonValue();
+    theme->obj["dark"].type = NpJsonValue::J_OBJ;
+    auto clean_colors = [&](const NpJsonValue* src) -> NpJsonValue* {
+        NpJsonValue* out = npj_new(NpJsonValue::J_OBJ);
+        if (!src || src->type != NpJsonValue::J_OBJ) return out;
+        for (const auto& k : src->keys) {
+            if (!allowed.count(k)) continue;
+            auto it = src->obj.find(k);
+            if (it == src->obj.end() || it->second.type != NpJsonValue::J_STR) continue;
+            if (!npj_color_valid(it->second.str)) continue;
+            NpJsonValue sv;
+            sv.type = NpJsonValue::J_STR;
+            sv.str = npj_trim(it->second.str);
+            npj_obj_set(*out, k, std::move(sv));
+        }
+        return out;
+    };
+    auto merge_colors = [&](NpJsonValue& dst, const NpJsonValue* src) {
+        NpJsonValue* cc = clean_colors(src);
+        for (const auto& k : cc->keys) {
+            auto it = cc->obj.find(k);
+            if (it != cc->obj.end()) npj_obj_set(dst, k, it->second);
+        }
+        delete cc;
+    };
+    const NpJsonValue* colors = npj_obj_get(&data, "colors");
+    if (colors && colors->type == NpJsonValue::J_OBJ) {
+        if (base == "light") merge_colors(theme->obj["light"], colors);
+        else if (base == "dark") merge_colors(theme->obj["dark"], colors);
+        else {
+            merge_colors(theme->obj["light"], colors);
+            merge_colors(theme->obj["dark"], colors);
+        }
+    }
+    const NpJsonValue* lsrc = npj_obj_get(&data, "light");
+    if (lsrc && lsrc->type == NpJsonValue::J_OBJ) merge_colors(theme->obj["light"], lsrc);
+    const NpJsonValue* dsrc = npj_obj_get(&data, "dark");
+    if (dsrc && dsrc->type == NpJsonValue::J_OBJ) merge_colors(theme->obj["dark"], dsrc);
+    NpJsonValue icon;
+    icon.type = NpJsonValue::J_OBJ;
+    icon.keys = {"file", "default", "light", "dark"};
+    icon.obj["file"] = NpJsonValue();
+    icon.obj["default"] = NpJsonValue();
+    icon.obj["default"].type = NpJsonValue::J_OBJ;
+    icon.obj["light"] = NpJsonValue();
+    icon.obj["light"].type = NpJsonValue::J_OBJ;
+    icon.obj["dark"] = NpJsonValue();
+    icon.obj["dark"].type = NpJsonValue::J_OBJ;
+    const NpJsonValue* icon_src = npj_obj_get(&data, "icon");
+    if (icon_src && icon_src->type == NpJsonValue::J_OBJ) {
+        const NpJsonValue* f = npj_obj_get(icon_src, "file");
+        if (f && f->type == NpJsonValue::J_STR) {
+            std::string p = npj_trim(f->str);
+            if (!p.empty()) {
+                try {
+                    fs::path fp = fs::u8path(p);
+                    if (!fp.is_absolute()) {
+                        fp = (fs::u8path(base_dir) / fp).lexically_normal();
+                        p = fp.u8string();
+                    }
+                } catch (...) {}
+                icon.obj["file"].type = NpJsonValue::J_STR;
+                icon.obj["file"].str = p;
+            }
+        }
+        const char* color_keys[] = {"bg_color", "paper_color", "line_color"};
+        for (const char* ck : color_keys) {
+            const NpJsonValue* cv = npj_obj_get(icon_src, ck);
+            if (cv && cv->type == NpJsonValue::J_STR && npj_color_valid(cv->str)) {
+                NpJsonValue val;
+                val.type = NpJsonValue::J_STR;
+                val.str = npj_trim(cv->str);
+                npj_obj_set(icon.obj["default"], ck, std::move(val));
+            }
+        }
+        const char* modes[] = {"default", "light", "dark"};
+        for (const char* m : modes) {
+            const NpJsonValue* sub = npj_obj_get(icon_src, m);
+            if (!sub || sub->type != NpJsonValue::J_OBJ) continue;
+            for (const char* ck : color_keys) {
+                const NpJsonValue* cv = npj_obj_get(sub, ck);
+                if (cv && cv->type == NpJsonValue::J_STR && npj_color_valid(cv->str)) {
+                    NpJsonValue val;
+                    val.type = NpJsonValue::J_STR;
+                    val.str = npj_trim(cv->str);
+                    npj_obj_set(icon.obj[m], ck, std::move(val));
+                }
+            }
+        }
+    }
+    theme->obj["icon"] = std::move(icon);
+    return theme;
+}
+
+EXPORT void* np_theme_parse(void* data_doc, const char* base_dir, void* allowed_doc) {
+    if (!data_doc || !allowed_doc) return nullptr;
+    NpJsonValue* allowed_arr = (NpJsonValue*)allowed_doc;
+    if (allowed_arr->type != NpJsonValue::J_ARR) return nullptr;
+    std::unordered_set<std::string> allowed;
+    for (const auto& it : allowed_arr->arr) {
+        if (it.type == NpJsonValue::J_STR) allowed.insert(it.str);
+    }
+    return npj_theme_parse_obj(*(NpJsonValue*)data_doc, base_dir ? std::string(base_dir) : std::string(), allowed);
+}
+
+EXPORT void* np_theme_load_file(const char* path, void* allowed_doc) {
+    if (!path || !allowed_doc) return nullptr;
+    std::string data;
+    if (!npj_read_file_bytes(path, data)) return nullptr;
+    NpJsonValue root;
+    if (!npj_parse_doc(data, root) || root.type != NpJsonValue::J_OBJ) return nullptr;
+    NpJsonValue* allowed_arr = (NpJsonValue*)allowed_doc;
+    if (allowed_arr->type != NpJsonValue::J_ARR) return nullptr;
+    std::unordered_set<std::string> allowed;
+    for (const auto& it : allowed_arr->arr) {
+        if (it.type == NpJsonValue::J_STR) allowed.insert(it.str);
+    }
+    std::string base_dir;
+    try {
+        fs::path p = fs::u8path(path);
+        if (p.is_relative()) p = fs::absolute(p);
+        base_dir = p.parent_path().u8string();
+    } catch (...) {}
+    return npj_theme_parse_obj(root, base_dir, allowed);
+}
+
+static bool npj_theme_has_content(const NpJsonValue* theme) {
+    if (!theme || theme->type != NpJsonValue::J_OBJ) return false;
+    const NpJsonValue* light = npj_obj_get(theme, "light");
+    const NpJsonValue* dark = npj_obj_get(theme, "dark");
+    if ((light && light->type == NpJsonValue::J_OBJ && !light->keys.empty()) ||
+        (dark && dark->type == NpJsonValue::J_OBJ && !dark->keys.empty())) return true;
+    const NpJsonValue* icon = npj_obj_get(theme, "icon");
+    if (!icon || icon->type != NpJsonValue::J_OBJ) return false;
+    const NpJsonValue* file = npj_obj_get(icon, "file");
+    if (file && file->type == NpJsonValue::J_STR && !file->str.empty()) return true;
+    const char* subs[] = {"default", "light", "dark"};
+    for (const char* s : subs) {
+        const NpJsonValue* sub = npj_obj_get(icon, s);
+        if (sub && sub->type == NpJsonValue::J_OBJ && !sub->keys.empty()) return true;
+    }
+    return false;
+}
+
+EXPORT int np_theme_save_file(const char* path, void* theme_doc) {
+    if (!path || !theme_doc) return 0;
+    NpJsonValue* theme = (NpJsonValue*)theme_doc;
+    if (theme->type != NpJsonValue::J_OBJ) return 0;
+    NpJsonValue payload;
+    payload.type = NpJsonValue::J_OBJ;
+    const NpJsonValue* vname = npj_obj_get(theme, "name");
+    const NpJsonValue* vmode = npj_obj_get(theme, "mode");
+    const NpJsonValue* vlight = npj_obj_get(theme, "light");
+    const NpJsonValue* vdark = npj_obj_get(theme, "dark");
+    const NpJsonValue* vicon = npj_obj_get(theme, "icon");
+    NpJsonValue name_v;
+    name_v.type = NpJsonValue::J_STR;
+    name_v.str = vname ? npj_to_str(vname) : "Imported Theme";
+    npj_obj_set(payload, "name", std::move(name_v));
+    NpJsonValue base_v;
+    base_v.type = NpJsonValue::J_STR;
+    base_v.str = vmode ? npj_to_str(vmode) : "both";
+    npj_obj_set(payload, "base", std::move(base_v));
+    NpJsonValue light_v;
+    light_v.type = NpJsonValue::J_OBJ;
+    if (vlight && vlight->type == NpJsonValue::J_OBJ) {
+        for (const auto& k : vlight->keys) {
+            auto it = vlight->obj.find(k);
+            if (it != vlight->obj.end()) npj_obj_set(light_v, k, it->second);
+        }
+    }
+    npj_obj_set(payload, "light", std::move(light_v));
+    NpJsonValue dark_v;
+    dark_v.type = NpJsonValue::J_OBJ;
+    if (vdark && vdark->type == NpJsonValue::J_OBJ) {
+        for (const auto& k : vdark->keys) {
+            auto it = vdark->obj.find(k);
+            if (it != vdark->obj.end()) npj_obj_set(dark_v, k, it->second);
+        }
+    }
+    npj_obj_set(payload, "dark", std::move(dark_v));
+    NpJsonValue icon_v;
+    icon_v.type = NpJsonValue::J_OBJ;
+    icon_v.keys = {"file", "default", "light", "dark"};
+    icon_v.obj["file"] = NpJsonValue();
+    icon_v.obj["file"].type = NpJsonValue::J_NULL;
+    const NpJsonValue* ifile = npj_obj_get(vicon, "file");
+    if (ifile && ifile->type == NpJsonValue::J_STR) {
+        icon_v.obj["file"].type = NpJsonValue::J_STR;
+        icon_v.obj["file"].str = ifile->str;
+    }
+    const char* icon_subs[] = {"default", "light", "dark"};
+    for (const char* sub : icon_subs) {
+        NpJsonValue obj_v;
+        obj_v.type = NpJsonValue::J_OBJ;
+        const NpJsonValue* src = npj_obj_get(vicon, sub);
+        if (src && src->type == NpJsonValue::J_OBJ) {
+            for (const auto& k : src->keys) {
+                auto it = src->obj.find(k);
+                if (it != src->obj.end()) npj_obj_set(obj_v, k, it->second);
+            }
+        }
+        icon_v.obj[sub] = std::move(obj_v);
+    }
+    npj_obj_set(payload, "icon", std::move(icon_v));
+    std::string text = npj_dump(payload, 2);
+    return npj_write_atomic_bytes(path, text) ? 1 : 0;
+}
+
+EXPORT void* np_theme_list_dir(const char* dir, void* allowed_doc) {
+    if (!dir || !allowed_doc) return nullptr;
+    NpJsonValue* allowed_arr = (NpJsonValue*)allowed_doc;
+    if (allowed_arr->type != NpJsonValue::J_ARR) return nullptr;
+    std::unordered_set<std::string> allowed;
+    for (const auto& it : allowed_arr->arr) {
+        if (it.type == NpJsonValue::J_STR) allowed.insert(it.str);
+    }
+    NpJsonValue* out = npj_new(NpJsonValue::J_ARR);
+    try {
+        fs::path base = fs::u8path(dir);
+        std::error_code ec;
+        if (!fs::is_directory(base, ec)) return out;
+        std::vector<std::string> names;
+        for (auto& de : fs::directory_iterator(base, ec)) {
+            if (ec) break;
+            if (!de.is_regular_file()) continue;
+            std::string fn = de.path().filename().u8string();
+            std::string low = npj_ascii_lower(fn);
+            if (low.size() < 5 || low.substr(low.size() - 5) != ".json") continue;
+            names.push_back(fn);
+        }
+        std::stable_sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+            return npj_ascii_lower(a) < npj_ascii_lower(b);
+        });
+        for (const auto& fname : names) {
+            fs::path fp = base / fs::u8path(fname);
+            std::string data;
+            if (!npj_read_file_bytes(fp.u8string(), data)) continue;
+            NpJsonValue root;
+            if (!npj_parse_doc(data, root) || root.type != NpJsonValue::J_OBJ) continue;
+            fs::path abs = fp;
+            if (abs.is_relative()) abs = fs::absolute(abs);
+            NpJsonValue* theme = npj_theme_parse_obj(root, abs.parent_path().u8string(), allowed);
+            if (!theme) continue;
+            if (!npj_theme_has_content(theme)) { delete theme; continue; }
+            NpJsonValue entry;
+            entry.type = NpJsonValue::J_OBJ;
+            NpJsonValue fv; fv.type = NpJsonValue::J_STR; fv.str = fname;
+            npj_obj_set(entry, "file", std::move(fv));
+            NpJsonValue pv; pv.type = NpJsonValue::J_STR; pv.str = fp.u8string();
+            npj_obj_set(entry, "path", std::move(pv));
+            const NpJsonValue* tn = npj_obj_get(theme, "name");
+            std::string tname = tn ? npj_to_str(tn) : "";
+            if (tname.empty()) {
+                size_t dot = fname.rfind('.');
+                tname = dot == std::string::npos ? fname : fname.substr(0, dot);
+            }
+            NpJsonValue nv; nv.type = NpJsonValue::J_STR; nv.str = tname;
+            npj_obj_set(entry, "name", std::move(nv));
+            const NpJsonValue* tm = npj_obj_get(theme, "mode");
+            NpJsonValue mv; mv.type = NpJsonValue::J_STR; mv.str = tm ? npj_to_str(tm) : "both";
+            npj_obj_set(entry, "mode", std::move(mv));
+            npj_obj_set_ptr(entry, "theme", theme);
+            delete theme;
+            NpJsonValue* ep = npj_clone(entry);
+            out->arr.push_back(std::move(*ep));
+            delete ep;
+        }
+    } catch (...) {}
+    return out;
+}
+
+static const char* NPJ_UDL_RESERVED[] = {
+    "text","cpp","c","python","java","javascript","typescript",
+    "go","rust","csharp","php","ruby","kotlin","swift",
+    "html","xml","css","scss","json","yaml","toml","ini",
+    "markdown","sql","bash","powershell","batch",
+    "docker","make","cmake","diff","lua","perl","r",
+    "verilog","systemverilog","vhdl","terraform","hcl",
+    "auto","auto (by file extension)","text_only","text only",
+    "c++","java/c#/kotlin/scala/groovy","javascript/typescript","html/xml",
+    "batch/powershell","ini/config","verilog/systemverilog",
+    "terraform/hcl","dockerfile","makefile"
+};
+
+EXPORT int np_udl_name_reserved(const char* name) {
+    if (!name) return 1;
+    std::string low = npj_ascii_lower(npj_trim(std::string(name)));
+    for (const char* r : NPJ_UDL_RESERVED) {
+        if (low == r) return 1;
+    }
+    return 0;
+}
+
+static bool npj_udl_as_bool(const NpJsonValue* v, bool defval) {
+    if (!v) return defval;
+    if (v->type == NpJsonValue::J_BOOL) return v->b;
+    if (v->type == NpJsonValue::J_NUM) return v->is_int ? v->i64 != 0 : v->num != 0.0;
+    if (v->type == NpJsonValue::J_STR) {
+        std::string s = npj_ascii_lower(npj_trim(v->str));
+        if (s == "true" || s == "1" || s == "yes" || s == "on") return true;
+        if (s.empty() || s == "false" || s == "0" || s == "no" || s == "off") return false;
+    }
+    return defval;
+}
+
+static std::vector<std::string> npj_udl_tokens(const NpJsonValue* v, bool split_commas) {
+    std::vector<std::string> raw_items;
+    if (!v) return {};
+    if (v->type == NpJsonValue::J_STR) raw_items.push_back(v->str);
+    else if (v->type == NpJsonValue::J_ARR) {
+        for (const auto& it : v->arr) if (it.type == NpJsonValue::J_STR) raw_items.push_back(it.str);
+    }
+    std::vector<std::string> out;
+    for (const auto& item : raw_items) {
+        std::string cur;
+        for (size_t i = 0; i <= item.size(); i++) {
+            char c = i < item.size() ? item[i] : ' ';
+            unsigned char uc = (unsigned char)c;
+            bool sep = uc <= ' ' || (split_commas && c == ',');
+            if (sep) {
+                std::string t = npj_trim(cur);
+                if (!t.empty()) out.push_back(t);
+                cur.clear();
+            } else cur.push_back(c);
+        }
+    }
+    return out;
+}
+
+static std::vector<std::string> npj_dedupe(const std::vector<std::string>& items) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    for (const auto& s : items) {
+        if (s.empty() || !seen.insert(s).second) continue;
+        out.push_back(s);
+    }
+    return out;
+}
+
+static NpJsonValue npj_str_array(const std::vector<std::string>& items) {
+    NpJsonValue arr;
+    arr.type = NpJsonValue::J_ARR;
+    for (const auto& s : items) {
+        NpJsonValue v;
+        v.type = NpJsonValue::J_STR;
+        v.str = s;
+        arr.arr.push_back(std::move(v));
+    }
+    return arr;
+}
+
+static NpJsonValue* npj_udl_normalize_obj(const NpJsonValue* raw) {
+    if (!raw || raw->type != NpJsonValue::J_OBJ) return nullptr;
+    const NpJsonValue* vname = npj_obj_get(raw, "name");
+    std::string name = (vname && npj_truthy(vname)) ? npj_trim(npj_to_str(vname)) : "";
+    if (name.empty()) return nullptr;
+    if (np_udl_name_reserved(name.c_str())) return nullptr;
+    std::vector<std::string> exts;
+    const NpJsonValue* vext = npj_obj_get(raw, "extensions");
+    for (std::string tok : npj_udl_tokens(vext, true)) {
+        std::string e = npj_ascii_lower(tok);
+        if (e.rfind("*.", 0) == 0) e = e.substr(2);
+        else if (!e.empty() && e[0] == '.') e = e.substr(1);
+        if (!e.empty() && e != "*" && e != ".") exts.push_back(e);
+    }
+    exts = npj_dedupe(exts);
+    std::vector<std::string> lcs = npj_dedupe(npj_udl_tokens(npj_obj_get(raw, "line_comments"), false));
+    const NpJsonValue* vbs = npj_obj_get(raw, "block_comment_start");
+    const NpJsonValue* vbe = npj_obj_get(raw, "block_comment_end");
+    std::string bstart = (vbs && npj_truthy(vbs)) ? npj_trim(npj_to_str(vbs)) : "";
+    std::string bend = (vbe && npj_truthy(vbe)) ? npj_trim(npj_to_str(vbe)) : "";
+    if (bstart.empty() || bend.empty()) { bstart.clear(); bend.clear(); }
+    std::vector<std::string> delims = npj_dedupe(npj_udl_tokens(npj_obj_get(raw, "string_delimiters"), false));
+    std::string esc = "\\";
+    const NpJsonValue* vesc = npj_obj_get(raw, "escape_char");
+    if (vesc) esc = (vesc->type == NpJsonValue::J_NULL) ? "" : npj_trim(npj_to_str(vesc));
+    std::string esc_low = npj_ascii_lower(esc);
+    if (esc_low.empty() || esc_low == "none" || esc_low == "off") esc.clear();
+    if (esc.size() > 4) {
+        size_t n = 0, count = 0;
+        while (n < esc.size() && count < 4) {
+            unsigned char c = (unsigned char)esc[n];
+            size_t l = 1;
+            if ((c & 0xE0) == 0xC0) l = 2;
+            else if ((c & 0xF0) == 0xE0) l = 3;
+            else if ((c & 0xF8) == 0xF0) l = 4;
+            if (n + l > esc.size()) l = 1;
+            n += l;
+            count++;
+        }
+        esc = esc.substr(0, n);
+    }
+    auto words = [&](const char* key) -> std::vector<std::string> {
+        return npj_dedupe(npj_udl_tokens(npj_obj_get(raw, key), true));
+    };
+    NpJsonValue* out = npj_new(NpJsonValue::J_OBJ);
+    out->keys = {
+        "name","extensions","case_sensitive","keywords","types","builtins",
+        "line_comments","block_comment_start","block_comment_end",
+        "string_delimiters","escape_char","numbers","multiline_strings","fold_brackets"
+    };
+    NpJsonValue nv; nv.type = NpJsonValue::J_STR; nv.str = name;
+    out->obj["name"] = std::move(nv);
+    out->obj["extensions"] = npj_str_array(exts);
+    out->obj["case_sensitive"] = NpJsonValue();
+    out->obj["case_sensitive"].type = NpJsonValue::J_BOOL;
+    out->obj["case_sensitive"].b = npj_udl_as_bool(npj_obj_get(raw, "case_sensitive"), false);
+    out->obj["keywords"] = npj_str_array(words("keywords"));
+    out->obj["types"] = npj_str_array(words("types"));
+    out->obj["builtins"] = npj_str_array(words("builtins"));
+    out->obj["line_comments"] = npj_str_array(lcs);
+    NpJsonValue bs; bs.type = NpJsonValue::J_STR; bs.str = bstart;
+    out->obj["block_comment_start"] = std::move(bs);
+    NpJsonValue be; be.type = NpJsonValue::J_STR; be.str = bend;
+    out->obj["block_comment_end"] = std::move(be);
+    out->obj["string_delimiters"] = npj_str_array(delims);
+    NpJsonValue ev; ev.type = NpJsonValue::J_STR; ev.str = esc;
+    out->obj["escape_char"] = std::move(ev);
+    const NpJsonValue* vnum = npj_obj_get(raw, "numbers");
+    const NpJsonValue* vmulti = npj_obj_get(raw, "multiline_strings");
+    const NpJsonValue* vfold = npj_obj_get(raw, "fold_brackets");
+    out->obj["numbers"] = NpJsonValue();
+    out->obj["numbers"].type = NpJsonValue::J_BOOL;
+    out->obj["numbers"].b = npj_udl_as_bool(vnum, true);
+    out->obj["multiline_strings"] = NpJsonValue();
+    out->obj["multiline_strings"].type = NpJsonValue::J_BOOL;
+    out->obj["multiline_strings"].b = npj_udl_as_bool(vmulti, false);
+    out->obj["fold_brackets"] = NpJsonValue();
+    out->obj["fold_brackets"].type = NpJsonValue::J_BOOL;
+    out->obj["fold_brackets"].b = npj_udl_as_bool(vfold, true);
+    return out;
+}
+
+EXPORT void* np_udl_normalize(void* raw_doc) {
+    if (!raw_doc) return nullptr;
+    return npj_udl_normalize_obj((NpJsonValue*)raw_doc);
+}
+
+EXPORT void* np_udl_parse_file(const char* path) {
+    NpJsonValue* res = npj_new(NpJsonValue::J_OBJ);
+    auto make_err = [&](const std::string& msg) -> NpJsonValue* {
+        NpJsonValue okv; okv.type = NpJsonValue::J_BOOL; okv.b = false;
+        npj_obj_set(*res, "ok", std::move(okv));
+        NpJsonValue ev; ev.type = NpJsonValue::J_STR; ev.str = msg;
+        npj_obj_set(*res, "error", std::move(ev));
+        return res;
+    };
+    std::string data;
+    if (!path || !npj_read_file_bytes(path, data)) return make_err("Invalid UDL file: unable to read file");
+    NpJsonValue root;
+    if (!npj_parse_doc(data, root)) return make_err("Invalid UDL file: invalid JSON");
+    const NpJsonValue* raw_list = nullptr;
+    if (root.type == NpJsonValue::J_OBJ) {
+        const NpJsonValue* langs = npj_obj_get(&root, "languages");
+        if (langs && langs->type == NpJsonValue::J_ARR) raw_list = langs;
+        else raw_list = &root;
+    } else if (root.type == NpJsonValue::J_ARR) {
+        raw_list = &root;
+    } else {
+        return make_err("Invalid UDL file: expected a JSON object or list.");
+    }
+    if (!raw_list || raw_list->arr.empty()) return make_err("No language definitions found in file.");
+    NpJsonValue defs;
+    defs.type = NpJsonValue::J_ARR;
+    int skipped = 0;
+    for (const auto& raw : raw_list->arr) {
+        NpJsonValue* norm = npj_udl_normalize_obj(&raw);
+        if (!norm) { skipped++; continue; }
+        defs.arr.push_back(std::move(*norm));
+        delete norm;
+    }
+    if (defs.arr.empty()) return make_err("No valid language definitions found in file.");
+    NpJsonValue okv; okv.type = NpJsonValue::J_BOOL; okv.b = true;
+    npj_obj_set(*res, "ok", std::move(okv));
+    npj_obj_set(*res, "defs", std::move(defs));
+    NpJsonValue sk; sk.type = NpJsonValue::J_NUM; sk.is_int = true; sk.i64 = skipped; sk.num = skipped;
+    npj_obj_set(*res, "skipped", std::move(sk));
+    return res;
+}
+
+EXPORT void* np_udl_merge(void* existing_doc, void* incoming_doc) {
+    NpJsonValue* out_arr = npj_new(NpJsonValue::J_ARR);
+    std::unordered_map<std::string, size_t> index;
+    auto add_list = [&](const NpJsonValue* list, int* added, int* replaced) {
+        if (!list || list->type != NpJsonValue::J_ARR) return;
+        for (const auto& item : list->arr) {
+            NpJsonValue* norm = npj_udl_normalize_obj(&item);
+            if (!norm) continue;
+            const NpJsonValue* nv = npj_obj_get(norm, "name");
+            std::string key = npj_ascii_lower(nv ? nv->str : "");
+            auto it = index.find(key);
+            if (it != index.end()) {
+                out_arr->arr[it->second] = std::move(*norm);
+                if (replaced) (*replaced)++;
+            } else {
+                index[key] = out_arr->arr.size();
+                out_arr->arr.push_back(std::move(*norm));
+                if (added) (*added)++;
+            }
+            delete norm;
+        }
+    };
+    add_list(existing_doc ? (NpJsonValue*)existing_doc : nullptr, nullptr, nullptr);
+    int added = 0, replaced = 0;
+    add_list(incoming_doc ? (NpJsonValue*)incoming_doc : nullptr, &added, &replaced);
+    NpJsonValue* res = npj_new(NpJsonValue::J_OBJ);
+    npj_obj_set(*res, "languages", std::move(*out_arr));
+    delete out_arr;
+    NpJsonValue av; av.type = NpJsonValue::J_NUM; av.is_int = true; av.i64 = added; av.num = added;
+    npj_obj_set(*res, "added", std::move(av));
+    NpJsonValue rv; rv.type = NpJsonValue::J_NUM; rv.is_int = true; rv.i64 = replaced; rv.num = replaced;
+    npj_obj_set(*res, "replaced", std::move(rv));
+    return res;
+}
+
+struct NpXmlNode {
+    std::string tag;
+    std::vector<std::pair<std::string, std::string>> attrs;
+    std::string text;
+    std::vector<NpXmlNode*> children;
+};
+
+static const std::string* npj_xml_attr(const NpXmlNode* node, const std::string& name) {
+    if (!node) return nullptr;
+    for (const auto& kv : node->attrs) {
+        if (kv.first == name) return &kv.second;
+    }
+    return nullptr;
+}
+
+static std::string npj_cp_utf8(uint32_t cp) {
+    std::string out;
+    if (cp < 0x80) out.push_back((char)cp);
+    else if (cp < 0x800) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+static std::string npj_xml_decode(const std::string& s) {
+    std::string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '&') {
+            size_t semi = s.find(';', i + 1);
+            if (semi != std::string::npos && semi - i <= 12) {
+                std::string ent = s.substr(i + 1, semi - i - 1);
+                if (ent == "amp") { out.push_back('&'); i = semi + 1; continue; }
+                if (ent == "lt") { out.push_back('<'); i = semi + 1; continue; }
+                if (ent == "gt") { out.push_back('>'); i = semi + 1; continue; }
+                if (ent == "quot") { out.push_back('"'); i = semi + 1; continue; }
+                if (ent == "apos") { out.push_back('\''); i = semi + 1; continue; }
+                if (!ent.empty() && ent[0] == '#') {
+                    uint32_t cp = 0;
+                    bool ok = false;
+                    try {
+                        if (ent.size() > 2 && (ent[1] == 'x' || ent[1] == 'X')) {
+                            size_t pos = 0;
+                            cp = (uint32_t)std::stoul(ent.substr(2), &pos, 16);
+                            ok = pos == ent.size() - 2;
+                        } else if (ent.size() > 1) {
+                            size_t pos = 0;
+                            cp = (uint32_t)std::stoul(ent.substr(1), &pos, 10);
+                            ok = pos == ent.size() - 1;
+                        }
+                    } catch (...) { ok = false; }
+                    if (ok && cp > 0 && cp <= 0x10FFFF) {
+                        out += npj_cp_utf8(cp);
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+static bool npj_xml_parse(const std::string& src, std::vector<std::unique_ptr<NpXmlNode>>& arena, NpXmlNode*& root) {
+    size_t i = 0;
+    if (src.size() >= 3 && (unsigned char)src[0] == 0xEF &&
+        (unsigned char)src[1] == 0xBB && (unsigned char)src[2] == 0xBF) i = 3;
+    arena.push_back(std::make_unique<NpXmlNode>());
+    root = arena.back().get();
+    std::vector<NpXmlNode*> stack;
+    stack.push_back(root);
+    auto push_child = [&](const std::string& tag) -> NpXmlNode* {
+        auto node = std::make_unique<NpXmlNode>();
+        node->tag = tag;
+        NpXmlNode* ptr = node.get();
+        arena.push_back(std::move(node));
+        stack.back()->children.push_back(ptr);
+        return ptr;
+    };
+    while (i < src.size()) {
+        if (src[i] != '<') {
+            size_t next = src.find('<', i);
+            if (next == std::string::npos) next = src.size();
+            std::string text = npj_xml_decode(src.substr(i, next - i));
+            if (stack.size() > 1) stack.back()->text += text;
+            i = next;
+            continue;
+        }
+        if (src.compare(i, 4, "<!--") == 0) {
+            size_t e = src.find("-->", i + 4);
+            if (e == std::string::npos) return false;
+            i = e + 3;
+            continue;
+        }
+        if (src.compare(i, 9, "<![CDATA[") == 0) {
+            size_t e = src.find("]]>", i + 9);
+            if (e == std::string::npos) return false;
+            if (stack.size() > 1) stack.back()->text += src.substr(i + 9, e - i - 9);
+            i = e + 3;
+            continue;
+        }
+        if (src.compare(i, 2, "<?") == 0) {
+            size_t e = src.find("?>", i + 2);
+            if (e == std::string::npos) return false;
+            i = e + 2;
+            continue;
+        }
+        if (src.compare(i, 2, "<!") == 0) {
+            size_t e = src.find('>', i + 2);
+            if (e == std::string::npos) return false;
+            i = e + 1;
+            continue;
+        }
+        if (src.compare(i, 2, "</") == 0) {
+            i += 2;
+            size_t start = i;
+            while (i < src.size() && !std::isspace((unsigned char)src[i]) && src[i] != '>') i++;
+            std::string tag = src.substr(start, i - start);
+            size_t e = src.find('>', i);
+            if (e == std::string::npos) return false;
+            if (stack.size() <= 1 || stack.back()->tag != tag) return false;
+            stack.pop_back();
+            i = e + 1;
+            continue;
+        }
+        i++;
+        size_t start = i;
+        while (i < src.size() && !std::isspace((unsigned char)src[i]) && src[i] != '>' && src[i] != '/') i++;
+        std::string tag = src.substr(start, i - start);
+        if (tag.empty()) return false;
+        NpXmlNode* node = push_child(tag);
+        bool self_close = false;
+        while (i < src.size()) {
+            while (i < src.size() && std::isspace((unsigned char)src[i])) i++;
+            if (i >= src.size()) return false;
+            if (src[i] == '>') { i++; break; }
+            if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '>') { self_close = true; i += 2; break; }
+            size_t an = i;
+            while (i < src.size() && !std::isspace((unsigned char)src[i]) && src[i] != '=' && src[i] != '>' && src[i] != '/') i++;
+            std::string aname = src.substr(an, i - an);
+            if (aname.empty()) return false;
+            while (i < src.size() && std::isspace((unsigned char)src[i])) i++;
+            std::string aval;
+            if (i < src.size() && src[i] == '=') {
+                i++;
+                while (i < src.size() && std::isspace((unsigned char)src[i])) i++;
+                if (i >= src.size()) return false;
+                if (src[i] == '"' || src[i] == '\'') {
+                    char q = src[i++];
+                    size_t vs = i;
+                    while (i < src.size() && src[i] != q) i++;
+                    if (i >= src.size()) return false;
+                    aval = npj_xml_decode(src.substr(vs, i - vs));
+                    i++;
+                } else {
+                    size_t vs = i;
+                    while (i < src.size() && !std::isspace((unsigned char)src[i]) && src[i] != '>') i++;
+                    aval = npj_xml_decode(src.substr(vs, i - vs));
+                }
+            }
+            node->attrs.push_back({aname, aval});
+        }
+        if (!self_close) stack.push_back(node);
+    }
+    if (stack.size() != 1) return false;
+    return !root->children.empty();
+}
+
+static void npj_collect_auto(const NpXmlNode* node, std::vector<const NpXmlNode*>& out) {
+    if (!node) return;
+    if (node->tag == "AutoComplete") out.push_back(node);
+    for (const auto* ch : node->children) npj_collect_auto(ch, out);
+}
+
+static std::vector<const NpXmlNode*> npj_direct_children(const NpXmlNode* node, const char* tag) {
+    std::vector<const NpXmlNode*> out;
+    if (!node) return out;
+    for (const auto* ch : node->children) {
+        if (ch->tag == tag) out.push_back(ch);
+    }
+    return out;
+}
+
+static std::string npj_api_leaf(const std::string& raw) {
+    std::string text = npj_trim(raw);
+    const char* seps[] = {"->", "::", "."};
+    for (const char* sep : seps) {
+        std::string s(sep);
+        size_t pos = text.rfind(s);
+        if (pos != std::string::npos) text = text.substr(pos + s.size());
+    }
+    return npj_trim(text);
+}
+
+static bool npj_is_variadic_param(const std::string& raw) {
+    std::string p = npj_trim(raw);
+    if (p.empty()) return false;
+    if (p.find("...") != std::string::npos) return true;
+    size_t stars = 0;
+    while (stars < p.size() && p[stars] == '*') stars++;
+    if (stars < 1 || stars > 2) return false;
+    if (stars >= p.size()) return false;
+    unsigned char c = (unsigned char)p[stars];
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static std::string npj_join_params(const std::vector<std::string>& params) {
+    std::string out;
+    for (size_t i = 0; i < params.size(); i++) {
+        if (i) out += ", ";
+        out += params[i];
+    }
+    return out;
+}
+
+static NpJsonValue* npj_autocomplete_entry(const NpXmlNode* node) {
+    const std::string* lang_attr = npj_xml_attr(node, "language");
+    std::string language = lang_attr ? npj_trim(*lang_attr) : "";
+    if (language.empty()) return nullptr;
+    const std::string* ign = npj_xml_attr(node, "ignoreCase");
+    std::string ignore_raw = ign ? npj_ascii_lower(npj_trim(*ign)) : "yes";
+    bool ignore_case = !(ignore_raw == "no" || ignore_raw == "false" || ignore_raw == "0");
+    NpJsonValue* entry = npj_new(NpJsonValue::J_OBJ);
+    NpJsonValue lang_v; lang_v.type = NpJsonValue::J_STR; lang_v.str = language;
+    npj_obj_set(*entry, "language", std::move(lang_v));
+    NpJsonValue ign_v; ign_v.type = NpJsonValue::J_BOOL; ign_v.b = ignore_case;
+    npj_obj_set(*entry, "ignore_case", std::move(ign_v));
+    NpJsonValue symbols;
+    symbols.type = NpJsonValue::J_OBJ;
+    for (const NpXmlNode* kw : npj_direct_children(node, "KeyWord")) {
+        const std::string* name_attr = npj_xml_attr(kw, "name");
+        std::string name = name_attr ? npj_trim(*name_attr) : "";
+        if (name.empty()) continue;
+        const std::string* func_attr = npj_xml_attr(kw, "func");
+        std::string func_raw = func_attr ? npj_ascii_lower(npj_trim(*func_attr)) : "no";
+        bool func = (func_raw == "yes" || func_raw == "true" || func_raw == "1");
+        NpJsonValue overloads;
+        overloads.type = NpJsonValue::J_ARR;
+        NpJsonValue signatures;
+        signatures.type = NpJsonValue::J_ARR;
+        for (const NpXmlNode* ov : npj_direct_children(kw, "Overload")) {
+            NpJsonValue params_v;
+            params_v.type = NpJsonValue::J_ARR;
+            std::vector<std::string> params;
+            for (const NpXmlNode* param : npj_direct_children(ov, "Param")) {
+                const std::string* pn = npj_xml_attr(param, "name");
+                std::string pname = pn ? *pn : npj_trim(param->text);
+                pname = npj_trim(pname);
+                if (!pname.empty()) {
+                    params.push_back(pname);
+                    NpJsonValue pv; pv.type = NpJsonValue::J_STR; pv.str = pname;
+                    params_v.arr.push_back(std::move(pv));
+                }
+            }
+            const std::string* rv_attr = npj_xml_attr(ov, "retVal");
+            const std::string* dv_attr = npj_xml_attr(ov, "descr");
+            std::string ret = rv_attr ? npj_trim(*rv_attr) : "";
+            std::string descr = dv_attr ? npj_trim(*dv_attr) : "";
+            int min_params = 0, max_params = 0;
+            bool variadic = false;
+            for (const auto& p : params) {
+                if (npj_is_variadic_param(p)) { variadic = true; continue; }
+                max_params++;
+                if (p.find('=') == std::string::npos) min_params++;
+            }
+            if (variadic) max_params = 999;
+            NpJsonValue ov_obj;
+            ov_obj.type = NpJsonValue::J_OBJ;
+            NpJsonValue ret_v; ret_v.type = NpJsonValue::J_STR; ret_v.str = ret;
+            npj_obj_set(ov_obj, "ret", std::move(ret_v));
+            NpJsonValue d_v; d_v.type = NpJsonValue::J_STR; d_v.str = descr;
+            npj_obj_set(ov_obj, "descr", std::move(d_v));
+            NpJsonValue params_copy = params_v;
+            npj_obj_set(ov_obj, "params", std::move(params_copy));
+            NpJsonValue* ovp = npj_clone(ov_obj);
+            overloads.arr.push_back(std::move(*ovp));
+            delete ovp;
+            NpJsonValue sig_obj;
+            sig_obj.type = NpJsonValue::J_OBJ;
+            std::string sig_text = (ret.empty() ? std::string() : ret + " ") + name + "(" + npj_join_params(params) + ")";
+            NpJsonValue st; st.type = NpJsonValue::J_STR; st.str = sig_text;
+            npj_obj_set(sig_obj, "text", std::move(st));
+            NpJsonValue sd; sd.type = NpJsonValue::J_STR; sd.str = descr;
+            npj_obj_set(sig_obj, "descr", std::move(sd));
+            npj_obj_set(sig_obj, "params", std::move(params_v));
+            NpJsonValue minv; minv.type = NpJsonValue::J_NUM; minv.is_int = true; minv.i64 = min_params; minv.num = min_params;
+            npj_obj_set(sig_obj, "min_params", std::move(minv));
+            NpJsonValue maxv; maxv.type = NpJsonValue::J_NUM; maxv.is_int = true; maxv.i64 = max_params; maxv.num = max_params;
+            npj_obj_set(sig_obj, "max_params", std::move(maxv));
+            signatures.arr.push_back(std::move(sig_obj));
+        }
+        if (func) {
+            if (overloads.arr.empty()) {
+                NpJsonValue ov_obj;
+                ov_obj.type = NpJsonValue::J_OBJ;
+                NpJsonValue rv; rv.type = NpJsonValue::J_STR; rv.str = "";
+                npj_obj_set(ov_obj, "ret", std::move(rv));
+                npj_obj_set(ov_obj, "descr", std::move(rv));
+                NpJsonValue pv; pv.type = NpJsonValue::J_ARR;
+                npj_obj_set(ov_obj, "params", std::move(pv));
+                overloads.arr.push_back(std::move(ov_obj));
+                NpJsonValue sig_obj;
+                sig_obj.type = NpJsonValue::J_OBJ;
+                NpJsonValue st; st.type = NpJsonValue::J_STR; st.str = name + "(...)";
+                npj_obj_set(sig_obj, "text", std::move(st));
+                NpJsonValue sd; sd.type = NpJsonValue::J_STR; sd.str = "";
+                npj_obj_set(sig_obj, "descr", std::move(sd));
+                NpJsonValue pv2; pv2.type = NpJsonValue::J_ARR;
+                npj_obj_set(sig_obj, "params", std::move(pv2));
+                NpJsonValue minv; minv.type = NpJsonValue::J_NUM; minv.is_int = true; minv.i64 = 0; minv.num = 0;
+                npj_obj_set(sig_obj, "min_params", std::move(minv));
+                NpJsonValue maxv; maxv.type = NpJsonValue::J_NUM; maxv.is_int = true; maxv.i64 = 999; maxv.num = 999;
+                npj_obj_set(sig_obj, "max_params", std::move(maxv));
+                signatures.arr.push_back(std::move(sig_obj));
+            }
+        } else {
+            overloads.arr.clear();
+            signatures.arr.clear();
+        }
+        auto prev_it = symbols.obj.find(name);
+        if (prev_it != symbols.obj.end()) {
+            NpJsonValue* prev = &prev_it->second;
+            const NpJsonValue* prev_ovs = npj_obj_get(prev, "overloads");
+            if (prev_ovs && prev_ovs->type == NpJsonValue::J_ARR && !prev_ovs->arr.empty()) {
+                NpJsonValue* povs = &prev->obj["overloads"];
+                NpJsonValue* psigs = &prev->obj["signatures"];
+                for (const auto& item : overloads.arr) {
+                    NpJsonValue* c = npj_clone(item);
+                    povs->arr.push_back(std::move(*c));
+                    delete c;
+                }
+                for (const auto& item : signatures.arr) {
+                    NpJsonValue* c = npj_clone(item);
+                    psigs->arr.push_back(std::move(*c));
+                    delete c;
+                }
+                const NpJsonValue* pfunc = npj_obj_get(prev, "func");
+                bool pf = pfunc && pfunc->type == NpJsonValue::J_BOOL && pfunc->b;
+                prev->obj["func"].type = NpJsonValue::J_BOOL;
+                prev->obj["func"].b = pf || func;
+                continue;
+            }
+        }
+        NpJsonValue sym;
+        sym.type = NpJsonValue::J_OBJ;
+        NpJsonValue nm; nm.type = NpJsonValue::J_STR; nm.str = name;
+        npj_obj_set(sym, "name", std::move(nm));
+        NpJsonValue lf; lf.type = NpJsonValue::J_STR; lf.str = npj_api_leaf(name);
+        npj_obj_set(sym, "leaf", std::move(lf));
+        NpJsonValue fv; fv.type = NpJsonValue::J_BOOL; fv.b = func;
+        npj_obj_set(sym, "func", std::move(fv));
+        npj_obj_set(sym, "overloads", std::move(overloads));
+        npj_obj_set(sym, "signatures", std::move(signatures));
+        npj_obj_set(symbols, name, std::move(sym));
+    }
+    npj_obj_set(*entry, "symbols", std::move(symbols));
+    return entry;
+}
+
+static NpJsonValue* npj_parse_autocomplete_file(const std::string& path, bool& ok) {
+    ok = false;
+    std::string data;
+    if (!npj_read_file_bytes(path, data)) return nullptr;
+    std::vector<std::unique_ptr<NpXmlNode>> arena;
+    NpXmlNode* root = nullptr;
+    if (!npj_xml_parse(data, arena, root)) return nullptr;
+    std::vector<const NpXmlNode*> nodes;
+    if (!root->children.empty() && root->children[0]->tag == "AutoComplete") {
+        nodes.push_back(root->children[0]);
+    } else {
+        for (const auto* ch : root->children) npj_collect_auto(ch, nodes);
+    }
+    NpJsonValue* out = npj_new(NpJsonValue::J_ARR);
+    for (const auto* node : nodes) {
+        NpJsonValue* entry = npj_autocomplete_entry(node);
+        if (!entry) continue;
+        out->arr.push_back(std::move(*entry));
+        delete entry;
+    }
+    ok = true;
+    return out;
+}
+
+static std::string npj_xml_escape_attr(const std::string& text) {
+    std::string out;
+    for (char c : text) {
+        if (c == '&') out += "&amp;";
+        else if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '"') out += "&quot;";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static std::string npj_default_api_xml(const std::string& language, bool ignore_case, const NpJsonValue* items) {
+    std::vector<std::string> lines;
+    lines.push_back("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    lines.push_back("<NotepadPlus>");
+    lines.push_back("  <AutoComplete language=\"" + npj_xml_escape_attr(language) + "\" ignoreCase=\"" + (ignore_case ? std::string("yes") : std::string("no")) + "\">");
+    if (items && items->type == NpJsonValue::J_ARR) {
+        for (const auto& item : items->arr) {
+            if (item.type != NpJsonValue::J_ARR || item.arr.size() < 4) continue;
+            std::string name = item.arr[0].type == NpJsonValue::J_STR ? item.arr[0].str : "";
+            const NpJsonValue& ret_v = item.arr[1];
+            const NpJsonValue& descr_v = item.arr[2];
+            const NpJsonValue& ovs_v = item.arr[3];
+            bool ret_present = ret_v.type == NpJsonValue::J_STR;
+            std::string ret = ret_present ? ret_v.str : "";
+            std::string descr = descr_v.type == NpJsonValue::J_STR ? descr_v.str : "";
+            bool is_func = ovs_v.type == NpJsonValue::J_ARR && !ovs_v.arr.empty() && ret_present;
+            if (!is_func) {
+                lines.push_back("    <KeyWord name=\"" + npj_xml_escape_attr(name) + "\" func=\"no\" />");
+                continue;
+            }
+            lines.push_back("    <KeyWord name=\"" + npj_xml_escape_attr(name) + "\" func=\"yes\">");
+            for (const auto& params : ovs_v.arr) {
+                std::string attrs;
+                if (!ret.empty()) attrs += " retVal=\"" + npj_xml_escape_attr(ret) + "\"";
+                if (!descr.empty()) attrs += " descr=\"" + npj_xml_escape_attr(descr) + "\"";
+                lines.push_back("      <Overload" + attrs + ">");
+                if (params.type == NpJsonValue::J_ARR) {
+                    for (const auto& p : params.arr) {
+                        std::string pname = p.type == NpJsonValue::J_STR ? p.str : "";
+                        lines.push_back("        <Param name=\"" + npj_xml_escape_attr(pname) + "\" />");
+                    }
+                }
+                lines.push_back("      </Overload>");
+            }
+            lines.push_back("    </KeyWord>");
+        }
+    }
+    lines.push_back("  </AutoComplete>");
+    lines.push_back("</NotepadPlus>");
+    lines.push_back("");
+    std::string out;
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (i) out.push_back('\n');
+        out += lines[i];
+    }
+    return out;
+}
+
+EXPORT int np_autocomplete_ensure_defaults(const char* api_dir, void* specs_doc) {
+    if (!api_dir || !specs_doc) return 0;
+    NpJsonValue* specs = (NpJsonValue*)specs_doc;
+    if (specs->type != NpJsonValue::J_OBJ) return 0;
+    int created = 0;
+    try {
+        fs::path dir = fs::u8path(api_dir);
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        for (const auto& filename : specs->keys) {
+            auto it = specs->obj.find(filename);
+            if (it == specs->obj.end() || it->second.type != NpJsonValue::J_ARR) continue;
+            fs::path path = dir / fs::u8path(filename);
+            if (fs::is_regular_file(path, ec)) continue;
+            const auto& def = it->second.arr;
+            if (def.size() < 3) continue;
+            std::string language = def[0].type == NpJsonValue::J_STR ? def[0].str : "";
+            bool ignore_case = def[1].type == NpJsonValue::J_BOOL ? def[1].b : false;
+            std::string xml = npj_default_api_xml(language, ignore_case, &def[2]);
+            if (npj_write_atomic_bytes(path.u8string(), xml)) created++;
+        }
+    } catch (...) {}
+    return created;
+}
+
+EXPORT void* np_autocomplete_load_dir(const char* api_dir, void* specs_doc) {
+    if (!api_dir) return nullptr;
+    if (specs_doc) np_autocomplete_ensure_defaults(api_dir, specs_doc);
+    NpJsonValue* by_lang = npj_new(NpJsonValue::J_OBJ);
+    NpJsonValue errors;
+    errors.type = NpJsonValue::J_ARR;
+    int files_loaded = 0;
+    std::unordered_map<std::string, NpJsonValue*> buckets;
+    try {
+        fs::path dir = fs::u8path(api_dir);
+        std::error_code ec;
+        std::vector<std::string> names;
+        if (fs::is_directory(dir, ec)) {
+            for (auto& de : fs::directory_iterator(dir, ec)) {
+                if (ec) break;
+                if (!de.is_regular_file()) continue;
+                std::string fn = de.path().filename().u8string();
+                std::string low = npj_ascii_lower(fn);
+                if (low.size() < 4 || low.substr(low.size() - 4) != ".xml") continue;
+                names.push_back(fn);
+            }
+        }
+        std::stable_sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+            return npj_ascii_lower(a) < npj_ascii_lower(b);
+        });
+        for (const auto& fname : names) {
+            fs::path fp = dir / fs::u8path(fname);
+            bool ok = false;
+            NpJsonValue* parsed = npj_parse_autocomplete_file(fp.u8string(), ok);
+            if (!ok || !parsed) {
+                if (parsed) delete parsed;
+                NpJsonValue ev; ev.type = NpJsonValue::J_STR; ev.str = fname + ": invalid XML";
+                errors.arr.push_back(std::move(ev));
+                continue;
+            }
+            files_loaded++;
+            for (const auto& entry : parsed->arr) {
+                const NpJsonValue* lang_v = npj_obj_get(&entry, "language");
+                if (!lang_v || lang_v->type != NpJsonValue::J_STR) continue;
+                std::string lang = lang_v->str;
+                std::string key = npj_ascii_lower(lang);
+                auto bit = buckets.find(key);
+                NpJsonValue* bucket = nullptr;
+                if (bit == buckets.end()) {
+                    NpJsonValue b;
+                    b.type = NpJsonValue::J_OBJ;
+                    NpJsonValue lang_copy; lang_copy.type = NpJsonValue::J_STR; lang_copy.str = lang;
+                    npj_obj_set(b, "language", std::move(lang_copy));
+                    const NpJsonValue* ie = npj_obj_get(&entry, "ignore_case");
+                    NpJsonValue ic; ic.type = NpJsonValue::J_BOOL; ic.b = ie && ie->type == NpJsonValue::J_BOOL && ie->b;
+                    npj_obj_set(b, "ignore_case", std::move(ic));
+                    NpJsonValue syms; syms.type = NpJsonValue::J_OBJ;
+                    npj_obj_set(b, "symbols", std::move(syms));
+                    NpJsonValue fold; fold.type = NpJsonValue::J_OBJ;
+                    npj_obj_set(b, "by_fold", std::move(fold));
+                    if (!by_lang->obj.count(key)) by_lang->keys.push_back(key);
+                    by_lang->obj[key] = std::move(b);
+                    bucket = &by_lang->obj[key];
+                    buckets[key] = bucket;
+                } else {
+                    bucket = bit->second;
+                    const NpJsonValue* ie = npj_obj_get(&entry, "ignore_case");
+                    bool cur = bucket->obj["ignore_case"].type == NpJsonValue::J_BOOL && bucket->obj["ignore_case"].b;
+                    bucket->obj["ignore_case"].type = NpJsonValue::J_BOOL;
+                    bucket->obj["ignore_case"].b = cur || (ie && ie->type == NpJsonValue::J_BOOL && ie->b);
+                }
+                NpJsonValue* bucket_syms = &bucket->obj["symbols"];
+                const NpJsonValue* entry_syms = npj_obj_get(&entry, "symbols");
+                if (!entry_syms || entry_syms->type != NpJsonValue::J_OBJ) continue;
+                for (const auto& sname : entry_syms->keys) {
+                    auto sit = entry_syms->obj.find(sname);
+                    if (sit == entry_syms->obj.end()) continue;
+                    const NpJsonValue& sym = sit->second;
+                    auto pit = bucket_syms->obj.find(sname);
+                    if (pit != bucket_syms->obj.end()) {
+                        NpJsonValue* prev = &pit->second;
+                        const NpJsonValue* prev_ovs = npj_obj_get(prev, "overloads");
+                        if (prev_ovs && prev_ovs->type == NpJsonValue::J_ARR && !prev_ovs->arr.empty()) {
+                            NpJsonValue* povs = &prev->obj["overloads"];
+                            NpJsonValue* psigs = &prev->obj["signatures"];
+                            const NpJsonValue* so = npj_obj_get(&sym, "overloads");
+                            const NpJsonValue* ss = npj_obj_get(&sym, "signatures");
+                            if (so && so->type == NpJsonValue::J_ARR) {
+                                for (const auto& item : so->arr) {
+                                    NpJsonValue* c = npj_clone(item);
+                                    povs->arr.push_back(std::move(*c));
+                                    delete c;
+                                }
+                            }
+                            if (ss && ss->type == NpJsonValue::J_ARR) {
+                                for (const auto& item : ss->arr) {
+                                    NpJsonValue* c = npj_clone(item);
+                                    psigs->arr.push_back(std::move(*c));
+                                    delete c;
+                                }
+                            }
+                            const NpJsonValue* pf = npj_obj_get(prev, "func");
+                            const NpJsonValue* nf = npj_obj_get(&sym, "func");
+                            bool pfv = pf && pf->type == NpJsonValue::J_BOOL && pf->b;
+                            bool nfv = nf && nf->type == NpJsonValue::J_BOOL && nf->b;
+                            prev->obj["func"].type = NpJsonValue::J_BOOL;
+                            prev->obj["func"].b = pfv || nfv;
+                            continue;
+                        }
+                    }
+                    NpJsonValue* c = npj_clone(sym);
+                    if (!bucket_syms->obj.count(sname)) bucket_syms->keys.push_back(sname);
+                    bucket_syms->obj[sname] = std::move(*c);
+                    delete c;
+                }
+            }
+            delete parsed;
+        }
+        for (const auto& key : by_lang->keys) {
+            NpJsonValue* bucket = &by_lang->obj[key];
+            NpJsonValue fold;
+            fold.type = NpJsonValue::J_OBJ;
+            const NpJsonValue* syms = npj_obj_get(bucket, "symbols");
+            if (syms && syms->type == NpJsonValue::J_OBJ) {
+                for (const auto& sname : syms->keys) {
+                    auto sit = syms->obj.find(sname);
+                    if (sit == syms->obj.end()) continue;
+                    std::string fkey = npj_ascii_lower(sname);
+                    if (!fold.obj.count(fkey)) fold.keys.push_back(fkey);
+                    NpJsonValue* c = npj_clone(sit->second);
+                    fold.obj[fkey] = std::move(*c);
+                    delete c;
+                }
+            }
+            bucket->obj["by_fold"] = std::move(fold);
+        }
+    } catch (...) {}
+    NpJsonValue* res = npj_new(NpJsonValue::J_OBJ);
+    NpJsonValue dir_v; dir_v.type = NpJsonValue::J_STR; dir_v.str = api_dir;
+    npj_obj_set(*res, "dir", std::move(dir_v));
+    npj_obj_set(*res, "by_lang", std::move(*by_lang));
+    delete by_lang;
+    npj_obj_set(*res, "errors", std::move(errors));
+    NpJsonValue fl; fl.type = NpJsonValue::J_NUM; fl.is_int = true; fl.i64 = files_loaded; fl.num = files_loaded;
+    npj_obj_set(*res, "files_loaded", std::move(fl));
+    return res;
+}
+
+struct NpSha1 {
+    uint32_t h[5];
+    uint64_t total;
+    unsigned char buf[64];
+    size_t idx;
+};
+
+static uint32_t npj_rol(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
+
+static void npj_sha1_init(NpSha1& c) {
+    c.h[0] = 0x67452301u; c.h[1] = 0xEFCDAB89u; c.h[2] = 0x98BADCFEu;
+    c.h[3] = 0x10325476u; c.h[4] = 0xC3D2E1F0u;
+    c.total = 0; c.idx = 0;
+}
+
+static void npj_sha1_block(NpSha1& c, const unsigned char* p) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    }
+    for (int i = 16; i < 80; i++) w[i] = npj_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = c.h[0], b = c.h[1], d = c.h[2], e = c.h[3], f = c.h[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t k, t;
+        if (i < 20) { t = (b & d) | ((~b) & e); k = 0x5A827999u; }
+        else if (i < 40) { t = b ^ d ^ e; k = 0x6ED9EBA1u; }
+        else if (i < 60) { t = (b & d) | (b & e) | (d & e); k = 0x8F1BBCDCu; }
+        else { t = b ^ d ^ e; k = 0xCA62C1D6u; }
+        uint32_t temp = npj_rol(a, 5) + t + f + k + w[i];
+        f = e; e = d; d = npj_rol(b, 30); b = a; a = temp;
+    }
+    c.h[0] += a; c.h[1] += b; c.h[2] += d; c.h[3] += e; c.h[4] += f;
+}
+
+static void npj_sha1_update(NpSha1& c, const unsigned char* data, size_t len) {
+    c.total += len;
+    size_t i = 0;
+    while (i < len) {
+        size_t take = std::min(len - i, 64 - c.idx);
+        memcpy(c.buf + c.idx, data + i, take);
+        c.idx += take;
+        i += take;
+        if (c.idx == 64) { npj_sha1_block(c, c.buf); c.idx = 0; }
+    }
+}
+
+static std::string npj_sha1_hex(const std::string& data) {
+    NpSha1 c;
+    npj_sha1_init(c);
+    npj_sha1_update(c, (const unsigned char*)data.data(), data.size());
+    uint64_t bits = c.total * 8;
+    unsigned char pad = 0x80;
+    npj_sha1_update(c, &pad, 1);
+    unsigned char zero = 0;
+    while (c.idx != 56) npj_sha1_update(c, &zero, 1);
+    unsigned char len_be[8];
+    for (int i = 0; i < 8; i++) len_be[i] = (unsigned char)(bits >> (56 - i * 8));
+    npj_sha1_update(c, len_be, 8);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(40);
+    for (int i = 0; i < 5; i++) {
+        for (int j = 3; j >= 0; j--) {
+            unsigned char b = (unsigned char)(c.h[i] >> (j * 8));
+            out.push_back(hex[b >> 4]);
+            out.push_back(hex[b & 15]);
+        }
+    }
+    return out;
+}
+
+static bool npj_safe_basename(const std::string& s) {
+    if (s.empty() || s == "." || s == "..") return false;
+    for (char c : s) {
+        if (c == '/' || c == '\\' || c == ':' || c == '\0') return false;
+    }
+    return true;
+}
+
+static uint64_t npj_now_ms() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER li;
+    li.LowPart = ft.dwLowDateTime;
+    li.HighPart = ft.dwHighDateTime;
+    return (uint64_t)(li.QuadPart - 116444736000000000ULL) / 10000ULL;
+}
+
+static double npj_now_seconds() {
+    return (double)npj_now_ms() / 1000.0;
+}
+
+static std::string npj_unique_id() {
+    static volatile LONG64 counter = 0;
+    LONG64 c = InterlockedIncrement64(&counter);
+    uint64_t ms = npj_now_ms();
+    uint64_t mix = (uint64_t)ms * 2654435761ULL ^ ((uint64_t)c * 40503ULL) ^ (uint64_t)GetCurrentProcessId();
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%llu_%08llx", (unsigned long long)ms, (unsigned long long)(mix & 0xFFFFFFFFULL));
+    return buf;
+}
+
+static NpJsonValue* npj_history_load_index_arr(const std::string& doc_dir) {
+    NpJsonValue* out = npj_new(NpJsonValue::J_ARR);
+    std::string data;
+    fs::path p = fs::u8path(doc_dir) / "index.json";
+    if (!npj_read_file_bytes(p.u8string(), data)) return out;
+    NpJsonValue root;
+    if (!npj_parse_doc(data, root) || root.type != NpJsonValue::J_ARR) return out;
+    for (const auto& item : root.arr) {
+        if (item.type != NpJsonValue::J_OBJ) continue;
+        NpJsonValue* c = npj_clone(item);
+        out->arr.push_back(std::move(*c));
+        delete c;
+    }
+    return out;
+}
+
+static bool npj_history_save_index_arr(const std::string& doc_dir, const NpJsonValue* entries) {
+    if (!entries || entries->type != NpJsonValue::J_ARR) return false;
+    try {
+        fs::path dir = fs::u8path(doc_dir);
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        std::unordered_set<std::string> keep;
+        for (const auto& e : entries->arr) {
+            if (e.type != NpJsonValue::J_OBJ) continue;
+            const NpJsonValue* f = npj_obj_get(&e, "file");
+            if (f && f->type == NpJsonValue::J_STR && !f->str.empty()) keep.insert(f->str);
+        }
+        std::string text = npj_dump(*entries, 2);
+        if (!npj_write_atomic_bytes((dir / "index.json").u8string(), text)) return false;
+        for (auto& de : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (!de.is_regular_file()) continue;
+            std::string fn = de.path().filename().u8string();
+            if (fn == "index.json") continue;
+            std::string low = npj_ascii_lower(fn);
+            if (low.size() < 4 || low.substr(low.size() - 4) != ".txt") continue;
+            if (keep.count(fn)) continue;
+            std::error_code rec;
+            fs::remove(de.path(), rec);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+EXPORT char* np_doc_key_for_path(const char* path, int* out_len) {
+    if (!path) return dup_string("file_" + npj_sha1_hex(""), out_len);
+    std::wstring input;
+    try {
+        fs::path p = fs::u8path(path);
+        input = fs::absolute(p).lexically_normal().wstring();
+    } catch (...) {
+        return dup_string("file_" + npj_sha1_hex(path), out_len);
+    }
+    for (auto& c : input) if (c == L'/') c = L'\\';
+    int n = WideCharToMultiByte(CP_UTF8, 0, input.c_str(), (int)input.size(), NULL, 0, NULL, NULL);
+    std::string norm(n > 0 ? n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, input.c_str(), (int)input.size(), &norm[0], n, NULL, NULL);
+    norm = npj_ascii_lower(norm);
+    return dup_string("file_" + npj_sha1_hex(norm), out_len);
+}
+
+EXPORT int np_autosave_put(const char* dir, const char* doc_id, const char* content, int len) {
+    if (!dir || !doc_id || len < 0) return -1;
+    std::string id(doc_id);
+    if (!npj_safe_basename(id)) return -1;
+    std::string data;
+    if (content && len > 0) data.assign(content, (size_t)len);
+    try {
+        fs::path d = fs::u8path(dir);
+        std::error_code ec;
+        fs::create_directories(d, ec);
+        fs::path path = d / fs::u8path(id + ".txt");
+        std::string existing;
+        if (npj_read_file_bytes(path.u8string(), existing) && existing == data) return 0;
+        if (!npj_write_atomic_bytes(path.u8string(), data)) return -1;
+        return 1;
+    } catch (...) { return -1; }
+}
+
+EXPORT int np_autosave_clear(const char* dir) {
+    if (!dir) return 0;
+    try {
+        fs::path d = fs::u8path(dir);
+        std::error_code ec;
+        if (!fs::is_directory(d, ec)) return 1;
+        for (auto& de : fs::directory_iterator(d, ec)) {
+            if (ec) break;
+            std::error_code rec;
+            fs::remove(de.path(), rec);
+        }
+        fs::remove(d, ec);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+EXPORT int np_autosave_commit(const char* dir, void* entries_doc) {
+    if (!dir || !entries_doc) return 0;
+    NpJsonValue* entries = (NpJsonValue*)entries_doc;
+    if (entries->type != NpJsonValue::J_ARR) return 0;
+    if (entries->arr.empty()) {
+        np_autosave_clear(dir);
+        return 0;
+    }
+    try {
+        fs::path d = fs::u8path(dir);
+        std::error_code ec;
+        fs::create_directories(d, ec);
+        std::unordered_set<std::string> live;
+        for (const auto& e : entries->arr) {
+            const NpJsonValue* f = npj_obj_get(&e, "content_file");
+            if (f && f->type == NpJsonValue::J_STR) live.insert(f->str);
+        }
+        if (fs::is_directory(d, ec)) {
+            for (auto& de : fs::directory_iterator(d, ec)) {
+                if (ec) break;
+                if (!de.is_regular_file()) continue;
+                std::string fn = de.path().filename().u8string();
+                if (fn == "manifest.json") continue;
+                std::string low = npj_ascii_lower(fn);
+                if (low.size() < 4 || low.substr(low.size() - 4) != ".txt") continue;
+                if (live.count(fn)) continue;
+                std::error_code rec;
+                fs::remove(de.path(), rec);
+            }
+        }
+        NpJsonValue manifest;
+        manifest.type = NpJsonValue::J_OBJ;
+        NpJsonValue ver; ver.type = NpJsonValue::J_NUM; ver.is_int = true; ver.i64 = 1; ver.num = 1;
+        npj_obj_set(manifest, "version", std::move(ver));
+        NpJsonValue ts; ts.type = NpJsonValue::J_NUM; ts.num = npj_now_seconds();
+        npj_obj_set(manifest, "timestamp", std::move(ts));
+        NpJsonValue tabs_v;
+        tabs_v.type = NpJsonValue::J_ARR;
+        for (const auto& e : entries->arr) {
+            NpJsonValue* c = npj_clone(e);
+            tabs_v.arr.push_back(std::move(*c));
+            delete c;
+        }
+        npj_obj_set(manifest, "tabs", std::move(tabs_v));
+        if (!npj_write_atomic_bytes((d / "manifest.json").u8string(), npj_dump(manifest, 2))) return 0;
+        return (int)entries->arr.size();
+    } catch (...) { return 0; }
+}
+
+EXPORT void* np_autosave_read_manifest(const char* dir) {
+    if (!dir) return nullptr;
+    try {
+        fs::path p = fs::u8path(dir) / "manifest.json";
+        std::string data;
+        if (!npj_read_file_bytes(p.u8string(), data)) return nullptr;
+        NpJsonValue* root = new NpJsonValue();
+        if (!npj_parse_doc(data, *root)) { delete root; return nullptr; }
+        return root;
+    } catch (...) { return nullptr; }
+}
+
+EXPORT char* np_autosave_read_content(const char* dir, const char* filename, int* out_len) {
+    if (out_len) *out_len = 0;
+    if (!dir || !filename || !npj_safe_basename(filename)) return nullptr;
+    try {
+        fs::path p = fs::u8path(dir) / fs::u8path(filename);
+        std::string data;
+        if (!npj_read_file_bytes(p.u8string(), data)) return nullptr;
+        return dup_string(data, out_len);
+    } catch (...) { return nullptr; }
+}
+
+EXPORT int np_autosave_remove_entry(const char* dir, const char* doc_id) {
+    if (!dir || !doc_id || !npj_safe_basename(doc_id)) return 0;
+    try {
+        fs::path d = fs::u8path(dir);
+        fs::path mp = d / "manifest.json";
+        std::string data;
+        if (!npj_read_file_bytes(mp.u8string(), data)) return 0;
+        NpJsonValue root;
+        if (!npj_parse_doc(data, root) || root.type != NpJsonValue::J_OBJ) return 0;
+        const NpJsonValue* tabs = npj_obj_get(&root, "tabs");
+        if (!tabs || tabs->type != NpJsonValue::J_ARR) return 0;
+        NpJsonValue kept;
+        kept.type = NpJsonValue::J_ARR;
+        bool changed = false;
+        for (const auto& e : tabs->arr) {
+            if (e.type == NpJsonValue::J_OBJ) {
+                const NpJsonValue* did = npj_obj_get(&e, "doc_id");
+                if (did && did->type == NpJsonValue::J_STR && did->str == doc_id) {
+                    changed = true;
+                    continue;
+                }
+            }
+            NpJsonValue* c = npj_clone(e);
+            kept.arr.push_back(std::move(*c));
+            delete c;
+        }
+        if (!changed) return 0;
+        std::error_code ec;
+        fs::remove(d / fs::u8path(std::string(doc_id) + ".txt"), ec);
+        if (kept.arr.empty()) {
+            np_autosave_clear(dir);
+            return 1;
+        }
+        NpJsonValue manifest;
+        manifest.type = NpJsonValue::J_OBJ;
+        NpJsonValue ver; ver.type = NpJsonValue::J_NUM; ver.is_int = true; ver.i64 = 1; ver.num = 1;
+        npj_obj_set(manifest, "version", std::move(ver));
+        NpJsonValue ts; ts.type = NpJsonValue::J_NUM; ts.num = npj_now_seconds();
+        npj_obj_set(manifest, "timestamp", std::move(ts));
+        npj_obj_set(manifest, "tabs", std::move(kept));
+        return npj_write_atomic_bytes(mp.u8string(), npj_dump(manifest, 2)) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+EXPORT void* np_history_load_index(const char* doc_dir) {
+    if (!doc_dir) return npj_new(NpJsonValue::J_ARR);
+    try { return npj_history_load_index_arr(doc_dir); }
+    catch (...) { return npj_new(NpJsonValue::J_ARR); }
+}
+
+EXPORT int np_history_save_index(const char* doc_dir, void* entries_doc) {
+    if (!doc_dir || !entries_doc) return 0;
+    return npj_history_save_index_arr(doc_dir, (NpJsonValue*)entries_doc) ? 1 : 0;
+}
+
+EXPORT void* np_history_snapshot(const char* doc_dir, const char* content, int len, const char* label, int limit) {
+    if (!doc_dir || len < 0) return nullptr;
+    std::string data;
+    if (content && len > 0) data.assign(content, (size_t)len);
+    try {
+        fs::path d = fs::u8path(doc_dir);
+        NpJsonValue* entries = npj_history_load_index_arr(doc_dir);
+        std::string digest = npj_sha1_hex(data);
+        if (!entries->arr.empty()) {
+            const NpJsonValue* first = &entries->arr[0];
+            const NpJsonValue* sha = npj_obj_get(first, "sha1");
+            if (sha && sha->type == NpJsonValue::J_STR && sha->str == digest) {
+                delete entries;
+                return nullptr;
+            }
+        }
+        std::error_code ec;
+        fs::create_directories(d, ec);
+        std::string sid = npj_unique_id();
+        std::string fname = sid + ".txt";
+        if (!npj_write_atomic_bytes((d / fname).u8string(), data)) {
+            delete entries;
+            return nullptr;
+        }
+        NpJsonValue entry;
+        entry.type = NpJsonValue::J_OBJ;
+        NpJsonValue idv; idv.type = NpJsonValue::J_STR; idv.str = sid;
+        npj_obj_set(entry, "id", std::move(idv));
+        NpJsonValue tsv; tsv.type = NpJsonValue::J_NUM; tsv.num = npj_now_seconds();
+        npj_obj_set(entry, "ts", std::move(tsv));
+        NpJsonValue lbv; lbv.type = NpJsonValue::J_STR; lbv.str = label ? std::string(label) : std::string();
+        npj_obj_set(entry, "label", std::move(lbv));
+        NpJsonValue shv; shv.type = NpJsonValue::J_STR; shv.str = digest;
+        npj_obj_set(entry, "sha1", std::move(shv));
+        long long chars = (long long)np_utf8_char_count(data);
+        NpJsonValue chv; chv.type = NpJsonValue::J_NUM; chv.is_int = true; chv.i64 = chars; chv.num = (double)chars;
+        npj_obj_set(entry, "chars", std::move(chv));
+        NpJsonValue fnv; fnv.type = NpJsonValue::J_STR; fnv.str = fname;
+        npj_obj_set(entry, "file", std::move(fnv));
+        NpJsonValue updated;
+        updated.type = NpJsonValue::J_ARR;
+        NpJsonValue* ec_entry = npj_clone(entry);
+        updated.arr.push_back(std::move(*ec_entry));
+        delete ec_entry;
+        for (const auto& e : entries->arr) {
+            NpJsonValue* c = npj_clone(e);
+            updated.arr.push_back(std::move(*c));
+            delete c;
+        }
+        if (limit > 0 && (int)updated.arr.size() > limit) updated.arr.resize((size_t)limit);
+        delete entries;
+        if (!npj_history_save_index_arr(doc_dir, &updated)) return nullptr;
+        return npj_clone(entry);
+    } catch (...) { return nullptr; }
+}
+
+EXPORT char* np_history_read_snapshot(const char* doc_dir, const char* filename, int* out_len) {
+    if (out_len) *out_len = 0;
+    if (!doc_dir || !filename || !npj_safe_basename(filename)) return nullptr;
+    try {
+        fs::path p = fs::u8path(doc_dir) / fs::u8path(filename);
+        std::string data;
+        if (!npj_read_file_bytes(p.u8string(), data)) return nullptr;
+        return dup_string(data, out_len);
+    } catch (...) { return nullptr; }
+}
+
+static double npj_entry_ts(const NpJsonValue& e) {
+    const NpJsonValue* v = npj_obj_get(&e, "ts");
+    if (!v || v->type != NpJsonValue::J_NUM) return 0.0;
+    return v->is_int ? (double)v->i64 : v->num;
+}
+
+EXPORT int np_history_migrate(const char* old_dir, const char* new_dir, int limit) {
+    if (!old_dir || !new_dir) return 0;
+    try {
+        fs::path od = fs::u8path(old_dir);
+        fs::path nd = fs::u8path(new_dir);
+        std::error_code ec;
+        if (!fs::is_directory(od, ec)) return 0;
+        NpJsonValue* old_entries = npj_history_load_index_arr(old_dir);
+        NpJsonValue* new_entries = npj_history_load_index_arr(new_dir);
+        NpJsonValue merged;
+        merged.type = NpJsonValue::J_ARR;
+        std::unordered_set<std::string> seen;
+        for (const auto& e : new_entries->arr) {
+            const NpJsonValue* sha = npj_obj_get(&e, "sha1");
+            if (sha && sha->type == NpJsonValue::J_STR && !sha->str.empty()) seen.insert(sha->str);
+            NpJsonValue* c = npj_clone(e);
+            merged.arr.push_back(std::move(*c));
+            delete c;
+        }
+        fs::create_directories(nd, ec);
+        for (const auto& e : old_entries->arr) {
+            const NpJsonValue* sha = npj_obj_get(&e, "sha1");
+            std::string sha_s = (sha && sha->type == NpJsonValue::J_STR) ? sha->str : "";
+            if (!sha_s.empty() && seen.count(sha_s)) continue;
+            const NpJsonValue* f = npj_obj_get(&e, "file");
+            if (!f || f->type != NpJsonValue::J_STR || !npj_safe_basename(f->str)) continue;
+            fs::path src = od / fs::u8path(f->str);
+            if (!fs::is_regular_file(src, ec)) continue;
+            std::string dst_name = npj_unique_id() + ".txt";
+            fs::path dst = nd / fs::u8path(dst_name);
+            std::string bytes;
+            if (!npj_read_file_bytes(src.u8string(), bytes)) continue;
+            if (!npj_write_atomic_bytes(dst.u8string(), bytes)) continue;
+            NpJsonValue* ne = npj_clone(e);
+            NpJsonValue fnv; fnv.type = NpJsonValue::J_STR; fnv.str = dst_name;
+            ne->obj["file"] = std::move(fnv);
+            merged.arr.push_back(std::move(*ne));
+            delete ne;
+            if (!sha_s.empty()) seen.insert(sha_s);
+        }
+        delete old_entries;
+        delete new_entries;
+        std::stable_sort(merged.arr.begin(), merged.arr.end(), [](const NpJsonValue& a, const NpJsonValue& b) {
+            return npj_entry_ts(a) > npj_entry_ts(b);
+        });
+        if (limit > 0 && (int)merged.arr.size() > limit) merged.arr.resize((size_t)limit);
+        npj_history_save_index_arr(new_dir, &merged);
+        std::error_code rec;
+        fs::remove_all(od, rec);
+        return (int)merged.arr.size();
+    } catch (...) { return 0; }
+}
+
+static std::vector<std::string> npj_doc_strings(void* doc) {
+    std::vector<std::string> out;
+    if (!doc) return out;
+    NpJsonValue* arr = (NpJsonValue*)doc;
+    if (arr->type != NpJsonValue::J_ARR) return out;
+    for (const auto& it : arr->arr) out.push_back(npj_to_str(&it));
+    return out;
+}
+
+static NpJsonValue* npj_cli_error(const std::string& msg) {
+    NpJsonValue* res = npj_new(NpJsonValue::J_OBJ);
+    NpJsonValue okv; okv.type = NpJsonValue::J_BOOL; okv.b = false;
+    npj_obj_set(*res, "ok", std::move(okv));
+    NpJsonValue ev; ev.type = NpJsonValue::J_STR; ev.str = msg;
+    npj_obj_set(*res, "error", std::move(ev));
+    return res;
+}
+
+static std::string npj_opt_key(const std::string& raw) {
+    std::string name = raw.size() > 2 ? raw.substr(2) : raw;
+    for (char& c : name) if (c == '-') c = '_';
+    return name;
+}
+
+EXPORT void* np_cli_parse_spec(void* args_doc, void* value_doc, void* flag_doc) {
+    std::vector<std::string> args = npj_doc_strings(args_doc);
+    std::vector<std::string> value_opts = npj_doc_strings(value_doc);
+    std::vector<std::string> flag_opts = npj_doc_strings(flag_doc);
+    NpJsonValue opts;
+    opts.type = NpJsonValue::J_OBJ;
+    std::unordered_set<std::string> value_set, flag_set;
+    for (const auto& name : value_opts) {
+        value_set.insert(name);
+        NpJsonValue nv; nv.type = NpJsonValue::J_NULL;
+        npj_obj_set(opts, npj_opt_key(name), std::move(nv));
+    }
+    for (const auto& name : flag_opts) {
+        flag_set.insert(name);
+        NpJsonValue bv; bv.type = NpJsonValue::J_BOOL; bv.b = false;
+        npj_obj_set(opts, npj_opt_key(name), std::move(bv));
+    }
+    NpJsonValue pos;
+    pos.type = NpJsonValue::J_ARR;
+    size_t i = 0;
+    bool literal = false;
+    while (i < args.size()) {
+        const std::string& arg = args[i];
+        if (literal) {
+            NpJsonValue v; v.type = NpJsonValue::J_STR; v.str = arg;
+            pos.arr.push_back(std::move(v));
+            i++;
+            continue;
+        }
+        if (arg == "--") { literal = true; i++; continue; }
+        if (arg == "-h" || arg == "--help") {
+            NpJsonValue hv; hv.type = NpJsonValue::J_BOOL; hv.b = true;
+            npj_obj_set(opts, "_help", std::move(hv));
+            i++;
+            continue;
+        }
+        if (arg.rfind("--", 0) == 0) {
+            std::string name, val;
+            bool has_val = false;
+            size_t eq = arg.find('=');
+            if (eq != std::string::npos) {
+                name = arg.substr(0, eq);
+                val = arg.substr(eq + 1);
+                has_val = true;
+            } else {
+                name = arg;
+            }
+            if (value_set.count(name)) {
+                if (!has_val) {
+                    if (i + 1 >= args.size()) {
+                        return npj_cli_error(name + " requires a value");
+                    }
+                    val = args[++i];
+                }
+                NpJsonValue vv; vv.type = NpJsonValue::J_STR; vv.str = val;
+                npj_obj_set(opts, npj_opt_key(name), std::move(vv));
+            } else if (flag_set.count(name)) {
+                if (has_val) return npj_cli_error(name + " does not take a value");
+                NpJsonValue bv; bv.type = NpJsonValue::J_BOOL; bv.b = true;
+                npj_obj_set(opts, npj_opt_key(name), std::move(bv));
+            } else {
+                return npj_cli_error("unknown option: " + name);
+            }
+        } else {
+            NpJsonValue v; v.type = NpJsonValue::J_STR; v.str = arg;
+            pos.arr.push_back(std::move(v));
+        }
+        i++;
+    }
+    NpJsonValue* res = npj_new(NpJsonValue::J_OBJ);
+    NpJsonValue okv; okv.type = NpJsonValue::J_BOOL; okv.b = true;
+    npj_obj_set(*res, "ok", std::move(okv));
+    npj_obj_set(*res, "opts", std::move(opts));
+    npj_obj_set(*res, "pos", std::move(pos));
+    return res;
+}
+
+static bool npj_isfile(const std::string& path) {
+    try {
+        std::error_code ec;
+        return fs::is_regular_file(fs::u8path(path), ec);
+    } catch (...) { return false; }
+}
+
+static NpJsonValue* npj_cli_file_entry(const std::string& arg) {
+    std::string path = arg;
+    long long line = -1, col = -1;
+    auto all_digits = [](const std::string& s) -> bool {
+        if (s.empty()) return false;
+        for (char c : s) if (c < '0' || c > '9') return false;
+        return true;
+    };
+    size_t c2 = arg.rfind(':');
+    if (c2 != std::string::npos && c2 > 0 && c2 + 1 < arg.size() && all_digits(arg.substr(c2 + 1))) {
+        std::string left = arg.substr(0, c2);
+        size_t c1 = left.rfind(':');
+        if (c1 != std::string::npos && c1 > 0 && c1 + 1 < left.size() && all_digits(left.substr(c1 + 1))) {
+            std::string p = left.substr(0, c1);
+            if (!p.empty() && npj_isfile(p)) {
+                path = p;
+                try { line = std::stoll(left.substr(c1 + 1)); col = std::stoll(arg.substr(c2 + 1)); } catch (...) { line = -1; col = -1; path = arg; }
+            }
+        }
+    }
+    if (line < 0 && c2 != std::string::npos && c2 > 0 && c2 + 1 < arg.size() && all_digits(arg.substr(c2 + 1))) {
+        std::string p = arg.substr(0, c2);
+        if (!p.empty() && npj_isfile(p)) {
+            path = p;
+            try { line = std::stoll(arg.substr(c2 + 1)); col = 1; } catch (...) { line = -1; col = -1; path = arg; }
+        }
+    }
+    NpJsonValue* entry = npj_new(NpJsonValue::J_OBJ);
+    NpJsonValue pv; pv.type = NpJsonValue::J_STR; pv.str = path;
+    npj_obj_set(*entry, "path", std::move(pv));
+    if (line >= 0) {
+        NpJsonValue lv; lv.type = NpJsonValue::J_NUM; lv.is_int = true; lv.i64 = line; lv.num = (double)line;
+        npj_obj_set(*entry, "line", std::move(lv));
+    } else {
+        NpJsonValue lv; lv.type = NpJsonValue::J_NULL;
+        npj_obj_set(*entry, "line", std::move(lv));
+    }
+    if (col >= 0) {
+        NpJsonValue cv; cv.type = NpJsonValue::J_NUM; cv.is_int = true; cv.i64 = col; cv.num = (double)col;
+        npj_obj_set(*entry, "col", std::move(cv));
+    } else {
+        NpJsonValue cv; cv.type = NpJsonValue::J_NULL;
+        npj_obj_set(*entry, "col", std::move(cv));
+    }
+    return entry;
+}
+
+static bool npj_parse_positive_int(const std::string& raw, long long& out) {
+    std::string s = npj_trim(raw);
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    long long v = strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str() || end != s.c_str() + s.size()) return false;
+    if (v < 1) return false;
+    out = v;
+    return true;
+}
+
+EXPORT void* np_cli_parse_gui_args(void* args_doc) {
+    std::vector<std::string> args = npj_doc_strings(args_doc);
+    NpJsonValue opts;
+    opts.type = NpJsonValue::J_OBJ;
+    NpJsonValue action; action.type = NpJsonValue::J_STR; action.str = "";
+    npj_obj_set(opts, "action", std::move(action));
+    NpJsonValue files; files.type = NpJsonValue::J_ARR;
+    npj_obj_set(opts, "files", std::move(files));
+    NpJsonValue line_v; line_v.type = NpJsonValue::J_NULL;
+    npj_obj_set(opts, "line", std::move(line_v));
+    NpJsonValue col_v; col_v.type = NpJsonValue::J_NULL;
+    npj_obj_set(opts, "col", std::move(col_v));
+    NpJsonValue ro; ro.type = NpJsonValue::J_BOOL; ro.b = false;
+    npj_obj_set(opts, "readonly", std::move(ro));
+    NpJsonValue lang; lang.type = NpJsonValue::J_STR; lang.str = "";
+    npj_obj_set(opts, "lang", std::move(lang));
+    NpJsonValue restore; restore.type = NpJsonValue::J_BOOL; restore.b = true;
+    npj_obj_set(opts, "restore", std::move(restore));
+    long long gline = -1, gcol = -1;
+    bool line_set = false, col_set = false;
+    size_t i = 0;
+    bool literal = false;
+    auto make_ok = [&]() -> NpJsonValue* {
+        NpJsonValue* res = npj_new(NpJsonValue::J_OBJ);
+        NpJsonValue okv; okv.type = NpJsonValue::J_BOOL; okv.b = true;
+        npj_obj_set(*res, "ok", std::move(okv));
+        npj_obj_set(*res, "opts", std::move(opts));
+        return res;
+    };
+    while (i < args.size()) {
+        const std::string& arg = args[i];
+        if (literal) {
+            NpJsonValue* entry = npj_cli_file_entry(arg);
+            opts.obj["files"].arr.push_back(std::move(*entry));
+            delete entry;
+            i++;
+            continue;
+        }
+        if (arg == "--") { literal = true; i++; continue; }
+        if (arg == "-h" || arg == "--help") {
+            opts.obj["action"].type = NpJsonValue::J_STR;
+            opts.obj["action"].str = "help";
+            return make_ok();
+        }
+        if (arg == "--readonly") {
+            opts.obj["readonly"].type = NpJsonValue::J_BOOL;
+            opts.obj["readonly"].b = true;
+        } else if (arg == "--no-restore") {
+            opts.obj["restore"].type = NpJsonValue::J_BOOL;
+            opts.obj["restore"].b = false;
+        } else if (arg == "--line" || arg == "--col" || arg == "--lang" ||
+                   arg.rfind("--line=", 0) == 0 || arg.rfind("--col=", 0) == 0 || arg.rfind("--lang=", 0) == 0) {
+            std::string name, val;
+            size_t eq = arg.find('=');
+            if (eq != std::string::npos) {
+                name = arg.substr(0, eq);
+                val = arg.substr(eq + 1);
+            } else {
+                name = arg;
+                if (i + 1 >= args.size()) return npj_cli_error(name + " requires a value");
+                val = args[++i];
+            }
+            if (name == "--line" || name == "--col") {
+                long long num = 0;
+                if (!npj_parse_positive_int(val, num)) return npj_cli_error(name + " must be a positive integer");
+                if (name == "--line") { gline = num; line_set = true; }
+                else { gcol = num; col_set = true; }
+            } else {
+                bool blank = npj_trim(val).empty();
+                if (blank) return npj_cli_error("--lang requires a non-empty value");
+                opts.obj["lang"].type = NpJsonValue::J_STR;
+                opts.obj["lang"].str = val;
+            }
+        } else if (!arg.empty() && arg[0] == '-' && arg != "-") {
+            return npj_cli_error("unknown option: " + arg);
+        } else {
+            NpJsonValue* entry = npj_cli_file_entry(arg);
+            opts.obj["files"].arr.push_back(std::move(*entry));
+            delete entry;
+        }
+        i++;
+    }
+    if (line_set || col_set) {
+        if (opts.obj["files"].arr.size() != 1) return npj_cli_error("--line/--col require exactly one file argument");
+        NpJsonValue& entry = opts.obj["files"].arr[0];
+        if (line_set) {
+            entry.obj["line"].type = NpJsonValue::J_NUM;
+            entry.obj["line"].is_int = true;
+            entry.obj["line"].i64 = gline;
+            entry.obj["line"].num = (double)gline;
+        }
+        if (col_set) {
+            entry.obj["col"].type = NpJsonValue::J_NUM;
+            entry.obj["col"].is_int = true;
+            entry.obj["col"].i64 = gcol;
+            entry.obj["col"].num = (double)gcol;
+        }
+        if (entry.obj["line"].type != NpJsonValue::J_NULL && entry.obj["col"].type == NpJsonValue::J_NULL) {
+            entry.obj["col"].type = NpJsonValue::J_NUM;
+            entry.obj["col"].is_int = true;
+            entry.obj["col"].i64 = 1;
+            entry.obj["col"].num = 1.0;
+        }
+    }
+    return make_ok();
+}
+
+EXPORT char* np_cli_normalize_lang(const char* value, int* out_len) {
+    std::string raw = value ? npj_trim(std::string(value)) : std::string();
+    std::string low = npj_ascii_lower(raw);
+    static const std::pair<const char*, const char*> aliases[] = {
+        {"auto", ""}, {"auto (by file extension)", ""}, {"text_only", "text"}, {"text only", "text"},
+        {"plain", "text"}, {"plaintext", "text"}, {"txt", "text"},
+        {"c++", "cpp"}, {"cxx", "cpp"}, {"c#", "csharp"}, {"cs", "csharp"},
+        {"js", "javascript"}, {"ts", "typescript"}, {"py", "python"}, {"rb", "ruby"},
+        {"sh", "bash"}, {"zsh", "bash"}, {"ps1", "powershell"}, {"md", "markdown"},
+        {"yml", "yaml"}, {"xml", "xml"}, {"html", "html"}, {"htm", "html"}
+    };
+    for (const auto& kv : aliases) {
+        if (low == kv.first) return dup_string(kv.second, out_len);
+    }
+    static const char* popular[] = {
+        "text","cpp","c","python","java","javascript","typescript",
+        "go","rust","csharp","php","ruby","kotlin","swift",
+        "html","xml","css","scss","json","yaml","toml","ini",
+        "markdown","sql","bash","powershell","batch",
+        "docker","make","cmake","diff","lua","perl","r",
+        "verilog","systemverilog","vhdl","terraform","hcl"
+    };
+    for (const char* lex : popular) {
+        if (low == npj_ascii_lower(lex)) return dup_string(lex, out_len);
+    }
+    return dup_string(raw, out_len);
+}
+
+static NpJsonValue np2_make_str(const std::string& s) {
+    NpJsonValue v;
+    v.type = NpJsonValue::J_STR;
+    v.str = s;
+    return v;
+}
+
+static NpJsonValue np2_make_int(long long x) {
+    NpJsonValue v;
+    v.type = NpJsonValue::J_NUM;
+    v.is_int = true;
+    v.i64 = x;
+    v.num = (double)x;
+    return v;
+}
+
+static NpJsonValue np2_make_bool(bool b) {
+    NpJsonValue v;
+    v.type = NpJsonValue::J_BOOL;
+    v.b = b;
+    return v;
+}
+
+static std::string np2_utf8_from_cp(uint32_t cp) {
+    std::string out;
+    if (cp < 0x80) out.push_back((char)cp);
+    else if (cp < 0x800) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+    return out;
+}
+
+static bool np2_encode_text(const std::string& text, const std::string& encoding, std::string& out) {
+    std::string enc = npj_ascii_lower(npj_trim(encoding));
+    if (enc.empty() || enc == "utf-8" || enc == "utf8" || enc == "utf_8") {
+        out = text;
+        return true;
+    }
+    if (enc == "utf-8-sig" || enc == "utf_8_sig") {
+        out = "\xEF\xBB\xBF" + text;
+        return true;
+    }
+    bool utf16 = false;
+    bool utf16_le = true;
+    bool utf16_bom = false;
+    if (enc == "utf-16" || enc == "utf16" || enc == "utf_16" || enc == "unicode") {
+        utf16 = true;
+        utf16_le = true;
+        utf16_bom = true;
+    } else if (enc == "utf-16-le" || enc == "utf-16le" || enc == "utf_16_le") {
+        utf16 = true;
+        utf16_le = true;
+    } else if (enc == "utf-16-be" || enc == "utf-16be" || enc == "utf_16_be") {
+        utf16 = true;
+        utf16_le = false;
+    }
+    if (utf16) {
+        std::wstring w = np_utf8_to_wide(text);
+        out.clear();
+        out.reserve((utf16_bom ? 2 : 0) + w.size() * 2);
+        if (utf16_bom) {
+            out.push_back(utf16_le ? (char)0xFF : (char)0xFE);
+            out.push_back(utf16_le ? (char)0xFE : (char)0xFF);
+        }
+        for (wchar_t wc : w) {
+            uint16_t u = (uint16_t)wc;
+            if (utf16_le) {
+                out.push_back((char)(u & 0xFF));
+                out.push_back((char)((u >> 8) & 0xFF));
+            } else {
+                out.push_back((char)((u >> 8) & 0xFF));
+                out.push_back((char)(u & 0xFF));
+            }
+        }
+        return true;
+    }
+    UINT cp = 0;
+    if (enc == "mbcs" || enc == "ansi" || enc == "system ansi" || enc == "system_ansi" || enc == "locale") cp = CP_ACP;
+    else if (enc == "gbk" || enc == "gb2312" || enc == "gb_2312-80") cp = 936;
+    else if (enc == "gb18030") cp = 54936;
+    else if (enc == "big5" || enc == "big5-hkscs") cp = 950;
+    else if (enc == "shift_jis" || enc == "shift-jis" || enc == "sjis") cp = 932;
+    else if (enc == "euc-kr" || enc == "euc_kr" || enc == "euckr") cp = 949;
+    else if (enc == "windows-1252" || enc == "cp1252") cp = 1252;
+    else if (enc == "latin-1" || enc == "latin1" || enc == "iso-8859-1") cp = 28591;
+    else if (enc == "ascii") cp = 20127;
+    else if (enc.size() > 2 && enc.compare(0, 2, "cp") == 0) {
+        long value = 0;
+        bool digits_ok = true;
+        for (size_t i = 2; i < enc.size(); i++) {
+            if (enc[i] < '0' || enc[i] > '9') { digits_ok = false; break; }
+            value = value * 10 + (enc[i] - '0');
+            if (value > 65535) { digits_ok = false; break; }
+        }
+        if (!digits_ok || value <= 0) return false;
+        cp = (UINT)value;
+    } else {
+        return false;
+    }
+    if (cp == 20127) {
+        for (unsigned char c : text) if (c >= 0x80) return false;
+    }
+    std::wstring w = np_utf8_to_wide(text);
+    if (!text.empty() && w.empty()) return false;
+    if (w.empty()) {
+        out.clear();
+        return true;
+    }
+    int n = WideCharToMultiByte(cp, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return false;
+    out.resize((size_t)n);
+    WideCharToMultiByte(cp, 0, w.data(), (int)w.size(), &out[0], n, nullptr, nullptr);
+    return true;
+}
+
+static bool np2_read_utf8_file(const std::string& path, std::string& out) {
+    std::string data;
+    if (!npj_read_file_bytes(path, data)) return false;
+    if (data.size() >= 3 && (unsigned char)data[0] == 0xEF &&
+        (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) {
+        data.erase(0, 3);
+    }
+    if (!is_valid_utf8(data)) return false;
+    out.swap(data);
+    return true;
+}
+
+static std::string np2_editor_text_for_eol(const std::string& text, const std::string& eol) {
+    std::string lf;
+    lf.reserve(text.size());
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
+        lf.push_back(text[i]);
+    }
+    if (npj_ascii_lower(npj_trim(eol)) != "crlf") return lf;
+    std::string out;
+    out.reserve(lf.size() + lf.size() / 16 + 16);
+    for (char c : lf) {
+        if (c == '\n') out.push_back('\r');
+        out.push_back(c);
+    }
+    return out;
+}
+
+static void np2_replace_all_newlines(const std::string& text, std::string& out) {
+    out.clear();
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') i++;
+            out.push_back('\n');
+        } else {
+            out.push_back((char)c);
+        }
+    }
+}
+
+EXPORT int np_fs_write_text(const char* path, const char* text, int len, const char* encoding) {
+    if (!path || !*path || len < 0 || (!text && len > 0)) return 0;
+    std::string utf8(text ? text : "", (size_t)len);
+    std::string encoded;
+    if (!np2_encode_text(utf8, encoding ? encoding : "", encoded)) return 0;
+    return npj_write_atomic_bytes(path, encoded) ? 1 : 0;
+}
+
+EXPORT int np_fs_save_editor_text(const char* path, const char* text, int len, const char* encoding, const char* eol) {
+    if (!path || !*path || len < 0 || (!text && len > 0)) return 0;
+    std::string live(text ? text : "", (size_t)len);
+    std::string converted = np2_editor_text_for_eol(live, eol ? eol : "LF");
+    std::string encoded;
+    if (!np2_encode_text(converted, encoding ? encoding : "utf-8", encoded)) return 0;
+    return npj_write_atomic_bytes(path, encoded) ? 1 : 0;
+}
+
+EXPORT int np_fs_append_text(const char* path, const char* text, int len) {
+    if (!path || !*path || len < 0 || (!text && len > 0)) return 0;
+    try {
+        fs::path p = fs::u8path(path);
+        if (p.has_parent_path()) fs::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::binary | std::ios::app);
+        if (!f) return 0;
+        if (len > 0) f.write(text, len);
+        return f.good() ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+EXPORT char* np_fs_read_text_utf8(const char* path, int* out_len) {
+    if (out_len) *out_len = 0;
+    if (!path) return nullptr;
+    std::string text;
+    if (!np2_read_utf8_file(path, text)) return nullptr;
+    return dup_string(text, out_len);
+}
+
+EXPORT int np_macro_save_file(void* handle, const char* path) {
+    if (!handle || !path || !*path) return 0;
+    auto* rec = (NpMacroRecorder*)handle;
+    std::string json = np_macro_ops_to_json(rec->ops);
+    return npj_write_atomic_bytes(path, json) ? 1 : 0;
+}
+
+EXPORT int np_macro_load_file(void* handle, const char* path) {
+    if (!handle || !path || !*path) return 0;
+    auto* rec = (NpMacroRecorder*)handle;
+    std::string data;
+    if (!npj_read_file_bytes(path, data)) return -1;
+    if (data.size() >= 3 && (unsigned char)data[0] == 0xEF &&
+        (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) {
+        data.erase(0, 3);
+    }
+    if (!is_valid_utf8(data)) {
+        rec->ops.clear();
+        return 0;
+    }
+    bool ok = false;
+    std::vector<NpMacroOp> ops = np_macro_ops_from_json(data, &ok);
+    if (!ok) {
+        rec->ops.clear();
+        return 0;
+    }
+    rec->ops = std::move(ops);
+    np_macro_compress_ops(rec->ops);
+    return 1;
+}
+
+EXPORT char* np_plugin_scan(const char* base_dir) {
+    NpJsonValue arr;
+    arr.type = NpJsonValue::J_ARR;
+    if (base_dir && *base_dir) {
+        try {
+            fs::path base = fs::u8path(base_dir);
+            std::error_code ec;
+            if (fs::is_directory(base, ec)) {
+                std::vector<std::pair<std::string, std::string>> items;
+                fs::directory_iterator it(base, fs::directory_options::skip_permission_denied, ec), end;
+                for (; it != end; it.increment(ec)) {
+                    if (ec) { ec.clear(); continue; }
+                    std::error_code e2;
+                    if (!it->is_directory(e2)) continue;
+                    fs::path pj = it->path() / fs::u8path("plugin.json");
+                    if (!fs::is_regular_file(pj, e2)) continue;
+                    std::string name = np_wide_to_utf8(it->path().filename().wstring());
+                    std::string full = np_wide_to_utf8(it->path().wstring());
+                    items.push_back(std::make_pair(name, full));
+                }
+                std::sort(items.begin(), items.end(),
+                          [](const std::pair<std::string, std::string>& a,
+                             const std::pair<std::string, std::string>& b) {
+                              return a.first < b.first;
+                          });
+                for (const auto& item : items) {
+                    NpJsonValue s;
+                    s.type = NpJsonValue::J_STR;
+                    s.str = item.second;
+                    arr.arr.push_back(std::move(s));
+                }
+            }
+        } catch (...) {}
+    }
+    return dup_string(npj_dump(arr, -1), nullptr);
+}
+
+static bool np2_plugin_id_valid(const std::string& id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (char c : id) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') continue;
+        return false;
+    }
+    return true;
+}
+
+static bool np2_plugin_int_value(const NpJsonValue* v, long long& out) {
+    if (!v) {
+        out = 1;
+        return true;
+    }
+    if (v->type == NpJsonValue::J_NULL) return false;
+    if (v->type == NpJsonValue::J_BOOL) {
+        out = v->b ? 1 : 0;
+        return true;
+    }
+    if (v->type == NpJsonValue::J_NUM) {
+        if (v->is_int) {
+            out = v->i64;
+            return true;
+        }
+        if (!std::isfinite(v->num)) return false;
+        out = (long long)v->num;
+        return true;
+    }
+    if (v->type == NpJsonValue::J_STR) {
+        std::string s = npj_trim(v->str);
+        if (s.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        long long val = strtoll(s.c_str(), &end, 10);
+        if (errno != 0 || end == s.c_str() || *end != '\0') return false;
+        out = val;
+        return true;
+    }
+    return false;
+}
+
+static char* np2_plugin_error(const std::string& msg) {
+    NpJsonValue res;
+    res.type = NpJsonValue::J_OBJ;
+    npj_obj_set(res, "ok", np2_make_bool(false));
+    npj_obj_set(res, "error", np2_make_str(msg));
+    return dup_string(npj_dump(res, -1), nullptr);
+}
+
+EXPORT char* np_plugin_manifest_load(const char* folder, int host_api_version) {
+    if (!folder) return dup_string("null", nullptr);
+    fs::path path;
+    try {
+        path = fs::u8path(folder) / fs::u8path("plugin.json");
+        std::error_code ec;
+        if (!fs::is_regular_file(path, ec)) return dup_string("null", nullptr);
+    } catch (...) {
+        return dup_string("null", nullptr);
+    }
+    std::string raw;
+    if (!npj_read_file_bytes(np_wide_to_utf8(path.wstring()), raw)) {
+        return np2_plugin_error("plugin.json must be a JSON object");
+    }
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF &&
+        (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
+        raw.erase(0, 3);
+    }
+    NpJsonValue root;
+    if (!npj_parse_doc(raw, root) || root.type != NpJsonValue::J_OBJ) {
+        return np2_plugin_error("plugin.json must be a JSON object");
+    }
+    const NpJsonValue* vid = npj_obj_get(&root, "id");
+    std::string pid = npj_trim(vid ? npj_to_str(vid) : std::string());
+    if (!np2_plugin_id_valid(pid)) return np2_plugin_error("invalid or missing plugin id");
+    const NpJsonValue* ventry = npj_obj_get(&root, "entry");
+    std::string entry = npj_trim(ventry ? npj_to_str(ventry) : std::string("main.py"));
+    if (entry.empty()) return np2_plugin_error("missing entry");
+    const NpJsonValue* vversion = npj_obj_get(&root, "api_version");
+    long long version = 1;
+    if (!np2_plugin_int_value(vversion, version)) return np2_plugin_error("invalid api_version");
+    if (version > (long long)host_api_version) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "requires plugin API v%lld (host supports v%d)", version, host_api_version);
+        return np2_plugin_error(buf);
+    }
+    const NpJsonValue* vname = npj_obj_get(&root, "name");
+    std::string name = (vname && npj_truthy(vname)) ? npj_trim(npj_to_str(vname)) : pid;
+    npj_obj_set(root, "id", np2_make_str(pid));
+    npj_obj_set(root, "name", np2_make_str(name));
+    npj_obj_set(root, "entry", np2_make_str(entry));
+    npj_obj_set(root, "api_version", np2_make_int(version));
+    npj_obj_set(root, "folder", np2_make_str(folder));
+    NpJsonValue res;
+    res.type = NpJsonValue::J_OBJ;
+    npj_obj_set(res, "ok", np2_make_bool(true));
+    npj_obj_set(res, "manifest", std::move(root));
+    return dup_string(npj_dump(res, -1), nullptr);
+}
+
+EXPORT char* np_plugin_module_name(const char* pid, int* out_len) {
+    std::wstring w = np_utf8_to_wide(pid ? pid : "");
+    std::string out = "litenotepad_plugin_";
+    for (wchar_t wc : w) {
+        if ((wc >= L'A' && wc <= L'Z') || (wc >= L'a' && wc <= L'z') ||
+            (wc >= L'0' && wc <= L'9') || wc == L'_') {
+            out.push_back((char)wc);
+        } else {
+            out.push_back('_');
+        }
+    }
+    return dup_string(out, out_len);
+}
+
+static void np2_sanitize_style_item(const NpJsonValue* item, NpJsonValue& out) {
+    out = NpJsonValue();
+    out.type = NpJsonValue::J_OBJ;
+    if (!item || item->type != NpJsonValue::J_OBJ) return;
+    const NpJsonValue* vcolor = npj_obj_get(item, "color");
+    if (vcolor && vcolor->type == NpJsonValue::J_STR) {
+        std::string color = npj_trim(vcolor->str);
+        if (!color.empty()) npj_obj_set(out, "color", np2_make_str(color));
+    }
+    const NpJsonValue* vbold = npj_obj_get(item, "bold");
+    if (vbold && vbold->type == NpJsonValue::J_BOOL) npj_obj_set(out, "bold", np2_make_bool(vbold->b));
+    const NpJsonValue* vitalic = npj_obj_get(item, "italic");
+    if (vitalic && vitalic->type == NpJsonValue::J_BOOL) npj_obj_set(out, "italic", np2_make_bool(vitalic->b));
+}
+
+EXPORT char* np_style_overrides_normalize(void* raw_doc, void* allowed_doc) {
+    NpJsonValue out;
+    out.type = NpJsonValue::J_OBJ;
+    const NpJsonValue* raw = (const NpJsonValue*)raw_doc;
+    const NpJsonValue* allowed_doc_v = (const NpJsonValue*)allowed_doc;
+    if (!raw || raw->type != NpJsonValue::J_OBJ || !allowed_doc_v ||
+        allowed_doc_v->type != NpJsonValue::J_ARR) {
+        return dup_string(npj_dump(out, -1), nullptr);
+    }
+    std::unordered_set<std::string> allowed;
+    for (const auto& item : allowed_doc_v->arr) {
+        if (item.type == NpJsonValue::J_STR) allowed.insert(item.str);
+    }
+    for (const auto& scope : raw->keys) {
+        auto it = raw->obj.find(scope);
+        if (it == raw->obj.end() || it->second.type != NpJsonValue::J_OBJ) continue;
+        const NpJsonValue& raw_modes = it->second;
+        NpJsonValue modes;
+        modes.type = NpJsonValue::J_OBJ;
+        const char* mode_names[] = {"light", "dark"};
+        for (const char* mode_name : mode_names) {
+            auto mit = raw_modes.obj.find(mode_name);
+            if (mit == raw_modes.obj.end() || mit->second.type != NpJsonValue::J_OBJ) continue;
+            const NpJsonValue& raw_entries = mit->second;
+            NpJsonValue entries;
+            entries.type = NpJsonValue::J_OBJ;
+            for (const auto& key : raw_entries.keys) {
+                if (!allowed.count(key)) continue;
+                auto eit = raw_entries.obj.find(key);
+                if (eit == raw_entries.obj.end() || eit->second.type != NpJsonValue::J_OBJ) continue;
+                NpJsonValue clean_item;
+                np2_sanitize_style_item(&eit->second, clean_item);
+                if (!clean_item.keys.empty()) npj_obj_set(entries, key, std::move(clean_item));
+            }
+            if (!entries.keys.empty()) npj_obj_set(modes, mode_name, std::move(entries));
+        }
+        if (!modes.keys.empty()) npj_obj_set(out, scope, std::move(modes));
+    }
+    return dup_string(npj_dump(out, -1), nullptr);
+}
+
+struct Np2ShortcutParts {
+    bool ctrl = false;
+    bool alt = false;
+    bool shift = false;
+    bool win = false;
+    std::string key;
+    bool ok = false;
+};
+
+static bool np2_shortcut_fkey(const std::string& low) {
+    if (low.size() < 2 || low.size() > 3 || low[0] != 'f') return false;
+    for (size_t i = 1; i < low.size(); i++) if (low[i] < '0' || low[i] > '9') return false;
+    return true;
+}
+
+static Np2ShortcutParts np2_parse_shortcut(const std::string& raw_in) {
+    Np2ShortcutParts out;
+    std::string text = npj_trim(raw_in);
+    if (text.empty()) return out;
+    std::vector<std::string> parts;
+    if (text.size() >= 2 && text.compare(text.size() - 2, 2, "++") == 0) {
+        std::string body = text.substr(0, text.size() - 2);
+        size_t start = 0;
+        while (true) {
+            size_t pos = body.find('+', start);
+            if (pos == std::string::npos) {
+                parts.push_back(body.substr(start));
+                break;
+            }
+            parts.push_back(body.substr(start, pos - start));
+            start = pos + 1;
+        }
+        parts.push_back("+");
+    } else {
+        size_t start = 0;
+        while (true) {
+            size_t pos = text.find('+', start);
+            if (pos == std::string::npos) {
+                parts.push_back(text.substr(start));
+                break;
+            }
+            parts.push_back(text.substr(start, pos - start));
+            start = pos + 1;
+        }
+    }
+    for (const auto& raw_part : parts) {
+        std::string part = npj_trim(raw_part);
+        if (part.empty()) continue;
+        std::string low = npj_ascii_lower(part);
+        bool is_mod = low == "ctrl" || low == "control" || low == "shift" ||
+                      low == "alt" || low == "win" || low == "cmd";
+        if (is_mod && out.key.empty()) {
+            if (low == "ctrl" || low == "control") out.ctrl = true;
+            else if (low == "alt") out.alt = true;
+            else if (low == "shift") out.shift = true;
+            else out.win = true;
+        } else {
+            out.key = part;
+        }
+    }
+    if (out.key.empty()) return out;
+    std::string low = npj_ascii_lower(out.key);
+    if (out.key.size() == 1 && ((out.key[0] >= 'a' && out.key[0] <= 'z') ||
+                                (out.key[0] >= 'A' && out.key[0] <= 'Z'))) {
+        if (out.key[0] >= 'a' && out.key[0] <= 'z') out.key[0] = (char)(out.key[0] - 'a' + 'A');
+    } else if (out.key == "+" || low == "plus") out.key = "+";
+    else if (out.key == "-" || low == "minus") out.key = "-";
+    else if (out.key == "=" || low == "equal") out.key = "=";
+    else if (low == "space" || low == "spacebar") out.key = "Space";
+    else if (low == "enter" || low == "return") out.key = "Enter";
+    else if (low == "esc" || low == "escape") out.key = "Esc";
+    else if (low == "del" || low == "delete") out.key = "Del";
+    else if (low == "ins" || low == "insert") out.key = "Ins";
+    else if (low == "tab") out.key = "Tab";
+    else if (low == "backspace") out.key = "Backspace";
+    else if (low == "up") out.key = "Up";
+    else if (low == "down") out.key = "Down";
+    else if (low == "left") out.key = "Left";
+    else if (low == "right") out.key = "Right";
+    else if (low == "home") out.key = "Home";
+    else if (low == "end") out.key = "End";
+    else if (low == "pageup" || low == "pgup" || low == "prior") out.key = "PgUp";
+    else if (low == "pagedown" || low == "pgdn" || low == "next") out.key = "PgDn";
+    else if (np2_shortcut_fkey(low)) {
+        std::string letters = low;
+        for (char& c : letters) if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        out.key = letters;
+    }
+    out.ok = true;
+    return out;
+}
+
+static std::string np2_shortcut_canonical_impl(const Np2ShortcutParts& p) {
+    if (!p.ok) return "";
+    std::vector<std::string> mods;
+    if (p.ctrl) mods.push_back("Ctrl");
+    if (p.alt) mods.push_back("Alt");
+    if (p.shift) mods.push_back("Shift");
+    if (p.win) mods.push_back("Win");
+    std::string out;
+    for (const auto& m : mods) {
+        out += m;
+        out += "+";
+    }
+    out += p.key;
+    return out;
+}
+
+static bool np2_shortcut_key_valid(const std::string& key) {
+    if (key.size() == 1) return true;
+    std::string low = npj_ascii_lower(key);
+    static const char* keys[] = {
+        "space", "enter", "esc", "del", "ins", "tab", "backspace",
+        "up", "down", "left", "right", "home", "end", "pgup", "pgdn"
+    };
+    for (const char* k : keys) if (low == k) return true;
+    return np2_shortcut_fkey(low);
+}
+
+EXPORT char* np_shortcut_split(const char* raw) {
+    Np2ShortcutParts p = np2_parse_shortcut(raw ? raw : "");
+    NpJsonValue res;
+    res.type = NpJsonValue::J_OBJ;
+    NpJsonValue mods;
+    mods.type = NpJsonValue::J_ARR;
+    if (p.ok) {
+        if (p.ctrl) mods.arr.push_back(np2_make_str("ctrl"));
+        if (p.alt) mods.arr.push_back(np2_make_str("alt"));
+        if (p.shift) mods.arr.push_back(np2_make_str("shift"));
+        if (p.win) mods.arr.push_back(np2_make_str("win"));
+    }
+    npj_obj_set(res, "mods", std::move(mods));
+    npj_obj_set(res, "key", np2_make_str(p.ok ? p.key : ""));
+    return dup_string(npj_dump(res, -1), nullptr);
+}
+
+EXPORT char* np_shortcut_canonical(const char* raw, int* out_len) {
+    Np2ShortcutParts p = np2_parse_shortcut(raw ? raw : "");
+    return dup_string(np2_shortcut_canonical_impl(p), out_len);
+}
+
+EXPORT int np_shortcut_valid(const char* raw) {
+    Np2ShortcutParts p = np2_parse_shortcut(raw ? raw : "");
+    if (!p.ok) return 0;
+    return np2_shortcut_key_valid(p.key) ? 1 : 0;
+}
+
+EXPORT char* np_shortcuts_normalize(void* raw_doc, void* valid_ids_doc) {
+    NpJsonValue out;
+    out.type = NpJsonValue::J_OBJ;
+    const NpJsonValue* raw = (const NpJsonValue*)raw_doc;
+    const NpJsonValue* valid_doc = (const NpJsonValue*)valid_ids_doc;
+    if (!raw || raw->type != NpJsonValue::J_OBJ || !valid_doc || valid_doc->type != NpJsonValue::J_ARR) {
+        return dup_string(npj_dump(out, -1), nullptr);
+    }
+    std::unordered_set<std::string> valid;
+    for (const auto& item : valid_doc->arr) {
+        if (item.type == NpJsonValue::J_STR) valid.insert(item.str);
+    }
+    for (const auto& cid : raw->keys) {
+        if (!valid.count(cid)) continue;
+        auto it = raw->obj.find(cid);
+        if (it == raw->obj.end()) continue;
+        const NpJsonValue& value = it->second;
+        if (value.type == NpJsonValue::J_NULL) continue;
+        if (value.type == NpJsonValue::J_ARR || value.type == NpJsonValue::J_OBJ) continue;
+        if (value.type == NpJsonValue::J_NUM && (value.is_int ? value.i64 == 0 : value.num == 0.0)) continue;
+        std::string text = npj_to_str(&value);
+        if (npj_trim(text).empty()) {
+            npj_obj_set(out, cid, np2_make_str(""));
+            continue;
+        }
+        Np2ShortcutParts p = np2_parse_shortcut(text);
+        if (!p.ok) continue;
+        std::string canon = np2_shortcut_canonical_impl(p);
+        if (!canon.empty() && np2_shortcut_key_valid(p.key)) npj_obj_set(out, cid, np2_make_str(canon));
+    }
+    return dup_string(npj_dump(out, -1), nullptr);
+}
+
+EXPORT char* np_external_tools_normalize(void* raw_doc) {
+    NpJsonValue out;
+    out.type = NpJsonValue::J_ARR;
+    const NpJsonValue* raw = (const NpJsonValue*)raw_doc;
+    if (!raw || raw->type != NpJsonValue::J_ARR) return dup_string("[]", nullptr);
+    for (const auto& item : raw->arr) {
+        if (item.type != NpJsonValue::J_OBJ) continue;
+        const NpJsonValue* vn = npj_obj_get(&item, "name");
+        const NpJsonValue* vc = npj_obj_get(&item, "command");
+        std::string name = npj_trim((vn && npj_truthy(vn)) ? npj_to_str(vn) : std::string());
+        std::string command = npj_trim((vc && npj_truthy(vc)) ? npj_to_str(vc) : std::string());
+        if (name.empty() || command.empty()) continue;
+        const NpJsonValue* vcwd = npj_obj_get(&item, "cwd");
+        std::string cwd = npj_trim((vcwd && npj_truthy(vcwd)) ? npj_to_str(vcwd) : std::string());
+        const NpJsonValue* vsave = npj_obj_get(&item, "save_before_run");
+        const NpJsonValue* vparse = npj_obj_get(&item, "parse_diagnostics");
+        bool save_before_run = vsave ? npj_truthy(vsave) : true;
+        bool parse_diagnostics = vparse ? npj_truthy(vparse) : true;
+        NpJsonValue clean;
+        clean.type = NpJsonValue::J_OBJ;
+        npj_obj_set(clean, "name", np2_make_str(name));
+        npj_obj_set(clean, "command", np2_make_str(command));
+        npj_obj_set(clean, "cwd", np2_make_str(cwd));
+        npj_obj_set(clean, "save_before_run", np2_make_bool(save_before_run));
+        npj_obj_set(clean, "parse_diagnostics", np2_make_bool(parse_diagnostics));
+        out.arr.push_back(std::move(clean));
+    }
+    return dup_string(npj_dump(out, -1), nullptr);
+}
+
+static std::string np2_normcase_path(std::string s) {
+    for (char& c : s) {
+        if (c == '/') c = '\\';
+        else if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return s;
+}
+
+EXPORT char* np_recent_files_add(void* existing_doc, const char* path, int limit) {
+    NpJsonValue out;
+    out.type = NpJsonValue::J_ARR;
+    if (limit <= 0) limit = 20;
+    const NpJsonValue* existing = (const NpJsonValue*)existing_doc;
+    std::vector<std::string> items;
+    if (existing && existing->type == NpJsonValue::J_ARR) {
+        for (const auto& it : existing->arr) {
+            if (it.type != NpJsonValue::J_STR) continue;
+            items.push_back(it.str);
+            if ((int)items.size() >= limit) break;
+        }
+    }
+    std::string target = path ? path : "";
+    if (!target.empty()) {
+        std::string key = np2_normcase_path(target);
+        std::vector<std::string> filtered;
+        for (const auto& item : items) {
+            if (np2_normcase_path(item) == key) continue;
+            filtered.push_back(item);
+        }
+        items = filtered;
+        items.insert(items.begin(), target);
+        if ((int)items.size() > limit) items.resize((size_t)limit);
+    }
+    for (const auto& item : items) out.arr.push_back(np2_make_str(item));
+    return dup_string(npj_dump(out, -1), nullptr);
+}
+
+static bool np2_reserved_theme_name(const std::wstring& upper) {
+    static const wchar_t* names[] = {
+        L"CON", L"PRN", L"AUX", L"NUL",
+        L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6", L"COM7", L"COM8", L"COM9",
+        L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9"
+    };
+    for (const wchar_t* n : names) if (upper == n) return true;
+    return false;
+}
+
+EXPORT char* np_theme_filename(const char* name, int* out_len) {
+    std::string raw = (name && *name) ? std::string(name) : std::string("Theme");
+    std::wstring w = np_utf8_to_wide(raw);
+    auto is_space_w = [](wchar_t c) {
+        return c <= L' ' || c == 0x00A0 || c == 0x3000;
+    };
+    size_t a = 0, b = w.size();
+    while (a < b && is_space_w(w[a])) a++;
+    while (b > a && is_space_w(w[b - 1])) b--;
+    std::wstring base = w.substr(a, b - a);
+    if (base.empty()) base = L"Theme";
+    std::wstring clean;
+    bool prev_bad = false;
+    for (wchar_t c : base) {
+        bool bad = c < 0x20 || c == L'<' || c == L'>' || c == L':' || c == L'"' ||
+                   c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c == L'*';
+        if (bad) {
+            if (!prev_bad) clean.push_back(L'_');
+            prev_bad = true;
+        } else {
+            clean.push_back(c);
+            prev_bad = false;
+        }
+    }
+    auto strip_space_dot = [](std::wstring& s) {
+        size_t i = 0, j = s.size();
+        while (i < j && (s[i] == L' ' || s[i] == L'.')) i++;
+        while (j > i && (s[j - 1] == L' ' || s[j - 1] == L'.')) j--;
+        s = s.substr(i, j - i);
+    };
+    strip_space_dot(clean);
+    if (clean.empty()) clean = L"Theme";
+    if (clean.size() > 120) {
+        clean.resize(120);
+        strip_space_dot(clean);
+        if (clean.empty()) clean = L"Theme";
+    }
+    std::wstring upper = clean;
+    for (wchar_t& c : upper) if (c >= L'a' && c <= L'z') c = (wchar_t)(c - L'a' + L'A');
+    if (np2_reserved_theme_name(upper)) clean = L"_" + clean;
+    clean += L".json";
+    return dup_string(np_wide_to_utf8(clean), out_len);
+}
+
+EXPORT int np_theme_has_content(void* theme_doc) {
+    const NpJsonValue* theme = (const NpJsonValue*)theme_doc;
+    if (!theme || theme->type != NpJsonValue::J_OBJ) return 0;
+    if (npj_truthy(npj_obj_get(theme, "light")) || npj_truthy(npj_obj_get(theme, "dark"))) return 1;
+    const NpJsonValue* icon = npj_obj_get(theme, "icon");
+    if (!icon || icon->type != NpJsonValue::J_OBJ) return 0;
+    const char* keys[] = {"file", "default", "light", "dark"};
+    for (const char* key : keys) {
+        if (npj_truthy(npj_obj_get(icon, key))) return 1;
+    }
+    return 0;
+}
+
+EXPORT char* np_normalize_forced_lexer(const char* forced, int* out_len) {
+    std::string raw = forced ? forced : "";
+    std::string low = npj_ascii_lower(raw);
+    if (low == "auto" || low == "auto (by file extension)" || low == "text_only") {
+        return dup_string("", out_len);
+    }
+    return dup_string(raw, out_len);
+}
+
+EXPORT char* np_text_detect_eol(const char* text, const char* fallback, int* out_len) {
+    std::string s = text ? text : "";
+    if (s.find("\r\n") != std::string::npos) return dup_string("CRLF", out_len);
+    if (s.find('\r') != std::string::npos) return dup_string("CR", out_len);
+    if (s.find('\n') != std::string::npos) return dup_string("LF", out_len);
+    std::string fb = (fallback && *fallback) ? std::string(fallback) : std::string("LF");
+    return dup_string(fb, out_len);
+}
+
+EXPORT char* np_text_normalize_newlines(const char* text, int* out_len) {
+    std::string para;
+    np2_replace_all_newlines(text ? std::string(text) : std::string(), para);
+    return dup_string(para, out_len);
+}
+
+EXPORT char* np_text_apply_eol(const char* text, const char* eol, int* out_len) {
+    std::string normalized;
+    np2_replace_all_newlines(text ? std::string(text) : std::string(), normalized);
+    if (npj_ascii_lower(npj_trim(eol ? eol : "LF")) != "crlf") return dup_string(normalized, out_len);
+    std::string out;
+    out.reserve(normalized.size() + normalized.size() / 16 + 16);
+    for (char c : normalized) {
+        if (c == '\n') out.push_back('\r');
+        out.push_back(c);
+    }
+    return dup_string(out, out_len);
+}
+
+EXPORT char* np_decode_process_output(const char* data, int len, int* out_len) {
+    if (!data || len <= 0) return dup_string("", out_len);
+    std::string raw(data, (size_t)len);
+    if (is_valid_utf8(raw)) return dup_string(raw, out_len);
+    std::string out;
+    int wn = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wn > 0) {
+        std::wstring w((size_t)wn, L'\0');
+        MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), &w[0], wn);
+        out = np_wide_to_utf8(w);
+        return dup_string(out, out_len);
+    }
+    wn = MultiByteToWideChar(936, MB_ERR_INVALID_CHARS, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wn > 0) {
+        std::wstring w((size_t)wn, L'\0');
+        MultiByteToWideChar(936, MB_ERR_INVALID_CHARS, raw.data(), (int)raw.size(), &w[0], wn);
+        out = np_wide_to_utf8(w);
+        return dup_string(out, out_len);
+    }
+    wn = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wn > 0) {
+        std::wstring w((size_t)wn, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &w[0], wn);
+        out = np_wide_to_utf8(w);
+        return dup_string(out, out_len);
+    }
+    return dup_string("", out_len);
+}
+
+static void np2_append_symbol_entries(const NpJsonValue* raw,
+                                      std::vector<std::pair<std::string, std::string>>& parsed) {
+    if (!raw) return;
+    if (raw->type == NpJsonValue::J_ARR) {
+        for (const auto& entry : raw->arr) {
+            if (entry.type != NpJsonValue::J_ARR || entry.arr.size() < 2) continue;
+            std::string ch = npj_to_str(&entry.arr[0]);
+            std::string name = npj_to_str(&entry.arr[1]);
+            if (!ch.empty()) parsed.push_back(std::make_pair(ch, name));
+        }
+        return;
+    }
+    if (raw->type != NpJsonValue::J_STR) return;
+    std::vector<std::string> lines;
+    std::string cur;
+    const std::string& s = raw->str;
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (c == '\n' || c == '\r') {
+            if (c == '\r' && i + 1 < s.size() && s[i + 1] == '\n') i++;
+            lines.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    for (const auto& line_raw : lines) {
+        std::string line = npj_trim(line_raw);
+        if (line.empty()) continue;
+        size_t sp = line.find(' ');
+        std::string ch = sp == std::string::npos ? line : line.substr(0, sp);
+        std::string name = sp == std::string::npos ? ch : npj_trim(line.substr(sp + 1));
+        if (name.empty()) name = ch;
+        if (!ch.empty()) parsed.push_back(std::make_pair(ch, name));
+    }
+}
+
+EXPORT char* np_symbol_groups_build(void* source_doc) {
+    NpJsonValue result;
+    result.type = NpJsonValue::J_ARR;
+    const NpJsonValue* source = (const NpJsonValue*)source_doc;
+    std::unordered_set<std::string> seen;
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> groups;
+    auto add_group = [&](const std::string& category,
+                         const std::vector<std::pair<std::string, std::string>>& raw_items) {
+        std::vector<std::pair<std::string, std::string>> items;
+        for (const auto& kv : raw_items) {
+            if (kv.first.empty() || seen.count(kv.first)) continue;
+            seen.insert(kv.first);
+            items.push_back(kv);
+        }
+        if (!items.empty()) groups.push_back(std::make_pair(category, std::move(items)));
+    };
+    if (source && source->type == NpJsonValue::J_ARR) {
+        for (const auto& elem : source->arr) {
+            if (elem.type != NpJsonValue::J_ARR || elem.arr.size() < 2) continue;
+            std::string category = npj_to_str(&elem.arr[0]);
+            std::vector<std::pair<std::string, std::string>> parsed;
+            np2_append_symbol_entries(&elem.arr[1], parsed);
+            add_group(category, parsed);
+        }
+    }
+    std::vector<std::pair<std::string, std::string>> numbers;
+    for (int i = 1; i <= 20; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "circled number %d", i);
+        numbers.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x2460 + i - 1)), std::string(buf)));
+    }
+    for (int i = 1; i <= 20; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "parenthesized number %d", i);
+        numbers.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x2474 + i - 1)), std::string(buf)));
+    }
+    for (int i = 1; i <= 20; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "number %d full stop", i);
+        numbers.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x2488 + i - 1)), std::string(buf)));
+    }
+    for (int i = 1; i <= 10; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "double circled number %d", i);
+        numbers.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x24F5 + i - 1)), std::string(buf)));
+    }
+    for (int i = 1; i <= 10; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "dingbat negative circled number %d", i);
+        numbers.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x2776 + i - 1)), std::string(buf)));
+    }
+    for (int i = 1; i <= 10; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "dingbat circled sans-serif number %d", i);
+        numbers.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x2780 + i - 1)), std::string(buf)));
+    }
+    for (int i = 1; i <= 10; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "dingbat negative circled sans-serif number %d", i);
+        numbers.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x278A + i - 1)), std::string(buf)));
+    }
+    for (int i = 11; i <= 20; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "negative circled number %d", i);
+        numbers.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x24EB + i - 11)), std::string(buf)));
+    }
+    add_group("Enclosed Numbers", numbers);
+    std::vector<std::pair<std::string, std::string>> letters;
+    for (int i = 0; i < 26; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "circled capital letter %c", (char)('A' + i));
+        letters.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x24B6 + i)), std::string(buf)));
+    }
+    for (int i = 0; i < 26; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "circled small letter %c", (char)('a' + i));
+        letters.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x24D0 + i)), std::string(buf)));
+    }
+    for (int i = 0; i < 26; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "parenthesized small letter %c", (char)('a' + i));
+        letters.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x249C + i)), std::string(buf)));
+    }
+    add_group("Enclosed Letters", letters);
+    std::vector<std::pair<std::string, std::string>> braille;
+    const char* bits[] = {"1", "2", "3", "4", "5", "6"};
+    for (int i = 0; i < 64; i++) {
+        std::string name;
+        if (i == 0) name = "braille blank";
+        else {
+            name = "braille dots";
+            for (int b = 0; b < 6; b++) {
+                if (i & (1 << b)) {
+                    name += " ";
+                    name += bits[b];
+                }
+            }
+        }
+        braille.push_back(std::make_pair(np2_utf8_from_cp((uint32_t)(0x2800 + i)), name));
+    }
+    add_group("Braille Patterns", braille);
+    for (const auto& g : groups) {
+        NpJsonValue pair;
+        pair.type = NpJsonValue::J_ARR;
+        pair.arr.push_back(np2_make_str(g.first));
+        NpJsonValue list;
+        list.type = NpJsonValue::J_ARR;
+        for (const auto& item : g.second) {
+            NpJsonValue row;
+            row.type = NpJsonValue::J_ARR;
+            row.arr.push_back(np2_make_str(item.first));
+            row.arr.push_back(np2_make_str(item.second));
+            list.arr.push_back(std::move(row));
+        }
+        pair.arr.push_back(std::move(list));
+        result.arr.push_back(std::move(pair));
+    }
+    return dup_string(npj_dump(result, -1), nullptr);
 }
